@@ -16,6 +16,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     func,
+    true,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
@@ -79,7 +80,9 @@ class Group(Base):
     __table_args__ = (UniqueConstraint("name", "program_level", name="uq_group_name_level"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    name: Mapped[str] = mapped_column(String(32), index=True)
+    # Отдельного индекса по имени нет: его заменяет uq_group_name_level, у
+    # которого `name` ведущий столбец.
+    name: Mapped[str] = mapped_column(String(32))
     program_level: Mapped[ProgramLevel] = mapped_column(
         Enum(ProgramLevel, name="program_level"), index=True
     )
@@ -140,9 +143,9 @@ class LessonDate(Base):
     __table_args__ = (UniqueConstraint("lesson_id", "on_date", name="uq_lesson_date"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    lesson_id: Mapped[int] = mapped_column(
-        ForeignKey("lessons.id", ondelete="CASCADE"), index=True
-    )
+    # Без своего индекса: выборку по паре и каскадное удаление обслуживает
+    # uq_lesson_date, у которого `lesson_id` ведущий столбец.
+    lesson_id: Mapped[int] = mapped_column(ForeignKey("lessons.id", ondelete="CASCADE"))
     on_date: Mapped[date] = mapped_column(Date, index=True)
 
     lesson: Mapped[Lesson] = relationship(back_populates="dates")
@@ -152,11 +155,15 @@ class User(Base):
     __tablename__ = "users"
 
     telegram_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    # Индекс нужен рассылке (кому писать про группу) и внешнему ключу: при
+    # удалении группы SET NULL иначе обходит всю таблицу.
     group_id: Mapped[int | None] = mapped_column(
-        ForeignKey("groups.id", ondelete="SET NULL")
+        ForeignKey("groups.id", ondelete="SET NULL"), index=True
     )
-    # Писать ли человеку, когда расписание его группы изменилось.
-    notify: Mapped[bool] = mapped_column(Boolean, default=True)
+    # Писать ли человеку, когда расписание его группы изменилось. Умолчание
+    # и на стороне БД: на старой базе колонку добавляла доливка с DEFAULT TRUE,
+    # свежая база должна выглядеть так же.
+    notify: Mapped[bool] = mapped_column(Boolean, default=True, server_default=true())
     # Личные настройки приложения: «Реальные пары», открытый преподаватель.
     # Бот в них не заглядывает, только хранит и отдаёт обратно. Держать их
     # на устройстве нельзя: localStorage привязан к адресу страницы, а адрес
@@ -258,7 +265,9 @@ class LessonNote(Base):
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    telegram_id: Mapped[int] = mapped_column(BigInteger, index=True)
+    # Без своего индекса: заметки человека ищет uq_note_place, у которого
+    # `telegram_id` ведущий столбец.
+    telegram_id: Mapped[int] = mapped_column(BigInteger)
     group_id: Mapped[int] = mapped_column(
         ForeignKey("groups.id", ondelete="CASCADE"), index=True
     )

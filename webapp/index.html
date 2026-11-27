@@ -21,6 +21,25 @@
     <nav class="tabbar" id="tabbar"></nav>
   </div>
   <div class="sheet-root" id="sheet-root" hidden></div>
+  <!-- Страховка на случай, когда app.js не запустился вовсе: не скачался (оборвался
+       туннель) или упал ещё при разборе. Без неё на экране навсегда оставалось
+       «Загружаем расписание…». Дойдя до запуска, app.js ставит window.__vstuBooted,
+       и страховка молчит: дальше ошибки он показывает сам -->
+  <script>
+    window.__vstuFail = function () {
+      if (window.__vstuBooted) return;
+      var view = document.getElementById("view");
+      if (!view) return;
+      view.innerHTML = '<div class="state"><b>Приложение не запустилось</b>'
+        + '<div>Проверьте связь и откройте расписание заново кнопкой в боте.</div>'
+        + '<button class="close-btn" type="button" onclick="location.reload()">Перезагрузить</button></div>';
+    };
+    // только ошибки самого app.js: у моста Telegram свои, и они не смертельны
+    window.addEventListener("error", function (event) {
+      if (/\/app\.js/.test(event.filename || "")) window.__vstuFail();
+    });
+    setTimeout(window.__vstuFail, 20000);
+  </script>
   <!-- {{v}} в адресах статики сервер заменяет версией файлов: встроенный браузер
        Telegram иначе берёт старые app.js и app.css из кэша, не спрашивая сервер -->
   <!-- Мост Telegram (window.Telegram.WebApp) — локальная копия официального скрипта:
@@ -29,6 +48,6 @@
        https://telegram.org/js/telegram-web-app.js. В конце страницы, а не в head, чтобы
        «Загружаем…» показывалось сразу -->
   <script src="/static/telegram-web-app.js?v={{v}}"></script>
-  <script src="/static/app.js?v={{v}}"></script>
+  <script src="/static/app.js?v={{v}}" onerror="window.__vstuFail()"></script>
 </body>
 </html>

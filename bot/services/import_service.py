@@ -2,16 +2,19 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
+import re
 import tempfile
-from collections import defaultdict
+import zipfile
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import date
 from urllib.parse import quote, unquote, urlparse
 
 import aiohttp
-from sqlalchemy import delete, select
+from sqlalchemy import and_, delete, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..config import settings
@@ -54,15 +57,70 @@ def _semester_bounds() -> tuple[date, date]:
     )
 
 
-def _dates_basis() -> str:
+def dates_basis() -> str:
     """Отпечаток правил расчёта дат: границы семестра и версия алгоритма.
 
     Хранится у источника и сверяется на каждом импорте: пока он тот же, даты
     в базе и даты из нового разбора считались одинаково, и разницу между ними
-    можно показывать людям.
+    можно показывать людям. Не совпал — файл надо перекачать целиком, даже
+    если сайт отвечает 304 (см. source_service.load_source).
     """
     start, end = _semester_bounds()
     return f"{start.isoformat()}|{end.isoformat()}|{DATES_ALGO_VERSION}"
+
+
+_dates_basis = dates_basis  # прежнее имя
+
+
+class ImportRejected(ValueError):
+    """Разбор отвергнут целиком; текст написан для людей и уходит в настройки."""
+
+
+_CYRILLIC = re.compile(r"[А-Яа-яЁё]")
+
+
+def failure_reason(exc: BaseException) -> str:
+    """Короткая понятная причина сбоя загрузки — то, что увидят в настройках.
+
+    Текст самого исключения людям не отдаём: в нём бывают SQL, пути к
+    временным файлам и адреса хостов. Подробности пишет в журнал вызывающий.
+    Из ValueError берём сообщение, только если его писали мы (по-русски): так
+    выглядят ошибки парсера шахматки и проверки скачанного файла.
+    """
+    if isinstance(exc, ImportRejected):
+        return str(exc)
+    # таймаут раньше OSError и ClientError: он наследует им обоим
+    if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
+        return "Сайт университета не ответил вовремя"
+    if isinstance(exc, aiohttp.ClientResponseError):
+        return f"Сайт университета ответил ошибкой {exc.status}"
+    if isinstance(exc, (aiohttp.ClientError, OSError)):
+        return "Не удалось связаться с сайтом университета"
+    if isinstance(exc, ValueError):
+        text = str(exc).strip()[:200]
+        if _CYRILLIC.search(text):
+            return f"Файл не распознан: {text}"
+        return "Файл не распознан"
+    if isinstance(exc, zipfile.BadZipFile) or type(exc).__module__.split(".")[0] in (
+        "xlrd",
+        "openpyxl",
+    ):
+        return "Файл расписания повреждён или не читается"
+    return "Внутренняя ошибка при загрузке, подробности — в журнале бота"
+
+
+def is_temporary_failure(exc: BaseException) -> bool:
+    """Стоит ли повторить загрузку скоро: сбой временный, а не в самом файле.
+
+    Временные — сеть, таймаут и ответ 5xx сайта: через четверть часа сайт может
+    ответить. Всё остальное — файл отвергнут (`ImportRejected`), не разобран
+    (`ValueError` парсера), повреждён, ответ 4xx или наша внутренняя ошибка —
+    от повтора не изменится, и перекачивать такой файл каждые четверть часа
+    значит писать в import_logs по строке на каждую попытку.
+    """
+    if isinstance(exc, aiohttp.ClientResponseError):  # раньше ClientError: он его наследник
+        return exc.status >= 500
+    return isinstance(exc, (asyncio.TimeoutError, TimeoutError, aiohttp.ClientError, OSError))
 
 
 def normalize_url(url: str) -> str:
@@ -120,19 +178,31 @@ async def download_xls(url: str, etag: str = "", last_modified: str = "") -> Dow
             async for chunk in resp.content.iter_chunked(64 * 1024):
                 size += len(chunk)
                 if size > MAX_FILE_BYTES:
-                    raise ValueError("Файл слишком большой (> 20 МБ)")
+                    raise ImportRejected("Файл слишком большой (> 20 МБ)")
                 chunks.append(chunk)
     data = b"".join(chunks)
     if not data.startswith((OLE_MAGIC, ZIP_MAGIC)):
-        raise ValueError(
+        raise ImportRejected(
             "По ссылке не книга Excel (ожидался .xls или .xlsx). "
             "Проверьте ссылку — она должна вести прямо на файл расписания."
         )
     suffix = ".xlsx" if data.startswith(ZIP_MAGIC) else ".xls"
+    return Download(_write_temp(data, suffix), filename, new_etag, new_modified)
+
+
+def _write_temp(data: bytes, suffix: str) -> str:
+    """Кладёт книгу во временный файл -> путь. Не вышло записать — файла не остаётся."""
     fd, path = tempfile.mkstemp(suffix=suffix)
-    with os.fdopen(fd, "wb") as fh:
-        fh.write(data)
-    return Download(path, filename, new_etag, new_modified)
+    os.close(fd)
+    try:
+        with open(path, "wb") as fh:
+            fh.write(data)
+    except BaseException:
+        # диск полон или поток оборван: без этого файл лежал бы в /tmp вечно
+        with contextlib.suppress(OSError):
+            os.unlink(path)
+        raise
+    return path
 
 
 def _record_changes(
@@ -156,18 +226,24 @@ def _record_changes(
         diff = changes_svc.compare(was, now, with_dates=with_dates)
         if not diff:
             continue
-        if changes_svc.is_mass_date_shift(diff, len(now)):
-            # даты переехали у половины группы разом — это не учебный отдел
+        # Даты переехали у половины группы разом — это не учебный отдел.
+        # Такой сдвиг отсеиваем отдельно, а настоящие правки в той же группе
+        # оставляем: одна смена аудитории не должна тянуть за собой двадцать
+        # строк про даты.
+        real = changes_svc.without_mass_date_shift(diff, len(now))
+        if real != diff:
             log.warning(
-                "Группа %s: даты сдвинулись у %s пар из %s, уведомление не шлём",
-                group.name, len(diff), len(now),
+                "Группа %s: даты сдвинулись у половины пар (%s из %s), "
+                "в уведомление они не входят",
+                group.name, sum(1 for c in diff if c.dates), len(now),
             )
+        if not real:
             continue
         session.add(
             ScheduleChange(
                 group_id=group.id,
-                summary=changes_svc.summarize(group.name, diff),
-                count=len(diff),
+                summary=changes_svc.summarize(group.name, real),
+                count=len(real),
             )
         )
 
@@ -195,19 +271,54 @@ async def save_schedule(
     course = course or parsed.course
     sem_start, sem_end = _semester_bounds()
 
+    # Пустой разбор — это сбой чтения шахматки, а не «учебный отдел убрал все
+    # пары»: иначе расписание всех групп файла стёрлось бы, а людям ушло бы
+    # «убрана каждая пара». Проверяем до первого обращения к базе.
+    names = list(dict.fromkeys(parsed.groups))
+    wanted = set(names)
+    per_group = Counter(item.group for item in parsed.lessons if item.group in wanted)
+    if not per_group:
+        raise ImportRejected(
+            "В файле не найдено ни одной пары — прежнее расписание оставлено"
+        )
+    notes: list[str] = []
+
     # Даты сравниваем, только если правила их расчёта с прошлого импорта не
     # менялись: иначе разница между старыми и новыми — наша собственная.
     source_row = await session.get(ScheduleSource, source_id) if source_id else None
-    basis = _dates_basis()
+    basis = dates_basis()
     compare_dates = source_row is not None and source_row.date_basis == basis
     if source_row is not None:
         source_row.date_basis = basis
 
+    # Группы файла и группы, раньше принадлежавшие этому источнику, — одним
+    # запросом: по запросу на группу выходило бы полсотни обращений к базе.
+    scope = [and_(Group.program_level == level, Group.name.in_(names))]
+    if source_id is not None:
+        scope.append(Group.source_id == source_id)
+    found = list(await session.scalars(select(Group).where(or_(*scope))))
+    existing = {
+        g.name: g for g in found if g.program_level == level and g.name in wanted
+    }
+
+    # Группа пропала из файла (расформирована, переименована): в выборе группы
+    # ей делать нечего, но данные и выбор людей остаются — только отвязываем.
+    if source_id is not None:
+        gone = [
+            g for g in found
+            if g.source_id == source_id and existing.get(g.name) is not g
+        ]
+        for old in gone:
+            old.source_id = None
+        if gone:
+            log.info(
+                "Файл %s: групп больше нет, отвязаны от источника: %s",
+                source, ", ".join(g.name for g in gone),
+            )
+
     groups: dict[str, Group] = {}
-    for name in parsed.groups:
-        group = await session.scalar(
-            select(Group).where(Group.name == name, Group.program_level == level)
-        )
+    for name in names:
+        group = existing.get(name)
         if group is None:
             group = Group(name=name, program_level=level)
             session.add(group)
@@ -218,21 +329,39 @@ async def save_schedule(
         groups[name] = group
     await session.flush()
 
+    # Снимок старых пар: после удаления сравнивать будет не с чем, а разница
+    # нужна — из неё собирается уведомление «расписание изменилось».
+    group_ids = [g.id for g in groups.values()]
+    before = await changes_svc.snapshot(session, group_ids)
+
+    # Группа без единой пары в новом разборе при непустом старом расписании —
+    # сбой разбора её колонки, а не пустое расписание: оставляем старое.
+    protected: set[int] = set()
+    for name, group in groups.items():
+        was = len(before.get(group.id, []))
+        if not per_group[name] and was:
+            protected.add(group.id)
+            notes.append(f"Группа {name}: в файле нет пар, прежнее расписание оставлено")
+        elif was >= 10 and per_group[name] * 3 < was:
+            # Не отказ — учебный отдел и правда сокращает расписание, — но о
+            # резком падении надо знать.
+            notes.append(f"Группа {name}: пар стало {per_group[name]} вместо {was}")
+    for line in notes:
+        log.warning("Файл %s: %s", source, line)
+
     # Перезалив: у затронутых групп чистим старые занятия целиком. Даты удаляем
     # явно — не полагаемся на ON DELETE CASCADE, чтобы не зависеть от того,
     # включена ли в БД проверка внешних ключей.
-    group_ids = [g.id for g in groups.values()]
-    # Снимок старых пар: после удаления сравнивать будет не с чем, а разница
-    # нужна — из неё собирается уведомление «расписание изменилось».
-    before = await changes_svc.snapshot(session, group_ids)
-    if group_ids:
-        old_lessons = select(Lesson.id).where(Lesson.group_id.in_(group_ids))
+    rewrite_ids = [gid for gid in group_ids if gid not in protected]
+    if rewrite_ids:
+        old_lessons = select(Lesson.id).where(Lesson.group_id.in_(rewrite_ids))
         await session.execute(
             delete(LessonDate).where(LessonDate.lesson_id.in_(old_lessons))
         )
-        await session.execute(delete(Lesson).where(Lesson.group_id.in_(group_ids)))
+        await session.execute(delete(Lesson).where(Lesson.group_id.in_(rewrite_ids)))
 
     dates_count = 0
+    saved = 0
     after: dict[int, list[changes_svc.LessonSig]] = defaultdict(list)
     for item in parsed.lessons:
         group = groups.get(item.group)
@@ -258,13 +387,22 @@ async def save_schedule(
             date_origin=origin,
         )
         session.add(lesson)
+        saved += 1
         after[group.id].append(changes_svc.from_lesson(lesson, days))
         for day in days:
             lesson.dates.append(LessonDate(on_date=day))
             dates_count += 1
 
-    _record_changes(session, groups, before, after, with_dates=compare_dates)
+    _record_changes(
+        session,
+        {name: g for name, g in groups.items() if g.id not in protected},
+        before,
+        after,
+        with_dates=compare_dates,
+    )
 
+    # наши замечания идут первыми: в настройки уезжают только первые пять
+    warnings = [*notes, *parsed.warnings]
     session.add(
         ImportLog(
             source=source,
@@ -272,9 +410,9 @@ async def save_schedule(
             faculty=faculty,
             course=course,
             groups_count=len(groups),
-            lessons_count=len(parsed.lessons),
+            lessons_count=saved,
             status="ok",
-            message="; ".join(parsed.warnings[:20]),
+            message="; ".join(warnings[:20]),
         )
     )
     await session.commit()
@@ -284,9 +422,9 @@ async def save_schedule(
         faculty=faculty,
         course=course,
         groups=parsed.groups,
-        lessons_count=len(parsed.lessons),
+        lessons_count=saved,
         dates_count=dates_count,
-        warnings=parsed.warnings,
+        warnings=warnings,
     )
 
 
@@ -307,13 +445,52 @@ async def import_from_url(
     last_modified: str = "",
     **overrides,
 ) -> tuple[ImportResult | None, Download]:
-    """-> (результат, сведения о скачивании). Результат None — файл не менялся."""
-    download = await download_xls(url, etag, last_modified)
-    if download.unchanged:
-        return None, download
-    assert download.path is not None
+    """-> (результат, сведения о скачивании). Результат None — файл не менялся.
+
+    Сбой оставляет в import_logs строку со статусом error: раньше там были
+    одни успешные импорты, и по истории нельзя было понять, что файл месяц не
+    загружается. Исключение после записи летит дальше — решает вызывающий.
+    """
     try:
-        parsed = await parse_in_thread(download.path, download.filename)
-        return await save_schedule(session, parsed, source=url, **overrides), download
-    finally:
-        os.unlink(download.path)
+        download = await download_xls(url, etag, last_modified)
+        if download.unchanged:
+            return None, download
+        assert download.path is not None
+        try:
+            parsed = await parse_in_thread(download.path, download.filename)
+            return await save_schedule(session, parsed, source=url, **overrides), download
+        finally:
+            os.unlink(download.path)
+    except Exception as exc:
+        await _log_failure(session, url, overrides, exc)
+        raise
+
+
+async def _log_failure(
+    session: AsyncSession, url: str, overrides: dict, exc: Exception
+) -> None:
+    """Записывает неудавшийся импорт в import_logs; сам не падает.
+
+    Сессия после сбоя могла остаться посреди транзакции с половиной записей,
+    поэтому сначала rollback. Тип исключения — для разбора по истории; текст
+    самого исключения здесь не нужен, он есть в журнале бота.
+    """
+    try:
+        await session.rollback()
+        session.add(
+            ImportLog(
+                source=url,
+                program_level=overrides.get("level"),
+                faculty=overrides.get("faculty") or "",
+                course=overrides.get("course"),
+                groups_count=0,
+                lessons_count=0,
+                status="error",
+                message=f"{failure_reason(exc)} [{type(exc).__name__}]",
+            )
+        )
+        await session.commit()
+    except Exception:  # noqa: BLE001 — запись об ошибке не должна скрыть саму ошибку
+        log.exception("Запись об ошибке импорта %s не сохранилась", url)
+        with contextlib.suppress(Exception):
+            await session.rollback()

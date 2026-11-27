@@ -23,6 +23,7 @@ from aiogram.exceptions import (
     TelegramAPIError,
     TelegramBadRequest,
     TelegramForbiddenError,
+    TelegramMigrateToChat,
     TelegramNotFound,
     TelegramRetryAfter,
 )
@@ -52,12 +53,40 @@ PAUSE_SECONDS = 0.05
 # Что делать со строкой, когда кнопку в сообщении не удалось поправить.
 DONE = "done"    # кнопка уже ведёт куда надо
 GONE = "gone"    # сообщения больше нет или бот заблокирован — забыть строку
-RETRY = "retry"  # сеть или сервер Telegram — попробовать на следующем круге
+RETRY = "retry"  # сеть, сервер Telegram или наша ошибка — строку не трогаем, повторим
+FLOOD = "flood"  # Telegram просит ждать долго: обход прерываем, повторит сторож
+
+# Сколько секунд готовы простоять на просьбе Telegram подождать. Дольше нельзя:
+# пока ждём, мы держим _lock, и отправка сообщений встала бы вместе с нами.
+MAX_INLINE_WAIT = 5
+
+# Отказы, после которых сообщения уже не будет (текст ответа Telegram, строчными).
+# Любой другой BadRequest — ошибка нашего запроса (невалидный адрес кнопки,
+# битая разметка), и из-за неё забывать сообщения нельзя: так опустела бы вся
+# таблица, а после исправления кнопки остались бы мёртвыми.
+GONE_MARKERS = (
+    "message to edit not found",
+    "message can't be edited",
+    "message_id_invalid",
+    "chat not found",
+)
 
 # Отправка нового сообщения вытесняет старые, смена адреса правит их все.
 # Вперемешку эти два дела вернули бы кнопку в сообщение, у которого её
 # только что сняли, — и о нём бот уже не помнил бы.
 _lock = asyncio.Lock()
+
+# Поднимается, когда только что отправленное сообщение осталось на устаревшем
+# адресе и поправить его не вышло (см. _repoint_if_moved): сторожу пора пройти
+# по кнопкам ещё раз, хотя сам адрес больше не менялся.
+_recheck = False
+
+
+def take_recheck() -> bool:
+    """Забирает отметку «есть кнопки на старом адресе» -> была ли она."""
+    global _recheck
+    was, _recheck = _recheck, False
+    return was
 
 
 def keyboard(url: str) -> InlineKeyboardMarkup | None:
@@ -88,35 +117,66 @@ def surplus(message_ids: list[int], keep: int = KEEP_PER_CHAT) -> list[int]:
 
 def verdict(exc: TelegramAPIError) -> str:
     """Что значит отказ Telegram поправить кнопку в сообщении."""
-    if isinstance(exc, TelegramBadRequest) and "not modified" in exc.message:
-        # кнопка уже такая — например, бот упал посреди прошлого обхода
-        return DONE
-    if isinstance(exc, (TelegramBadRequest, TelegramForbiddenError, TelegramNotFound)):
-        # сообщение удалено, чат пропал, бот заблокирован: повтор не поможет
+    message = (getattr(exc, "message", "") or "").lower()
+    if isinstance(exc, TelegramBadRequest):
+        if "not modified" in message:
+            # кнопка уже такая — например, бот упал посреди прошлого обхода
+            return DONE
+        if any(marker in message for marker in GONE_MARKERS):
+            return GONE
+        return RETRY
+    if isinstance(exc, (TelegramForbiddenError, TelegramNotFound, TelegramMigrateToChat)):
+        # чат пропал, бот заблокирован, группа стала супергруппой: повтор не поможет
         return GONE
     return RETRY
 
 
-async def point_menu(bot: Bot, url: str) -> None:
+async def _set_menu(bot: Bot, chat_id: int, button) -> str:
+    """Кнопка меню одному чату -> DONE, GONE, RETRY или FLOOD."""
+    for attempt in (1, 2):
+        try:
+            await bot.set_chat_menu_button(chat_id=chat_id, menu_button=button)
+            return DONE
+        except TelegramRetryAfter as exc:
+            if attempt == 2 or exc.retry_after > MAX_INLINE_WAIT:
+                log.warning("Кнопка меню для %s: Telegram просит ждать %s с", chat_id, exc.retry_after)
+                return FLOOD
+            await asyncio.sleep(exc.retry_after)
+        except TelegramAPIError as exc:
+            # чат удалён, бот заблокирован — остальных это не касается
+            log.warning("Кнопка меню для %s не обновлена: %s", chat_id, exc)
+            return verdict(exc)
+    return FLOOD  # pragma: no cover
+
+
+async def point_menu(bot: Bot, url: str) -> bool:
     """Ставит кнопку меню всем: и по умолчанию, и каждому знакомому чату.
 
     У чата, где приложение уже открывали, есть собственная кнопка меню, и она
     главнее общей. Поэтому обновления одной только общей мало: пользователь
     продолжал бы нажимать свою, оставшуюся на адресе прошлого туннеля. Чаты
     берём из таблицы пользователей — тех, кто уже писал боту.
+
+    Возвращает True, когда доставлено всем, кому можно: заблокировавшие бота и
+    пропавшие чаты в счёт не идут. False — кто-то упёрся в сеть или в просьбу
+    Telegram подождать; сторож не должен считать адрес доставленным и
+    повторяет позже (см. main.UrlSync). Общая кнопка не вышла — исключение.
     """
     button = menu_button(url)
     await bot.set_chat_menu_button(menu_button=button)
 
     async with SessionLocal() as session:
         chat_ids = await svc.all_user_ids(session)
+    complete = True
     for chat_id in chat_ids:
-        try:
-            await bot.set_chat_menu_button(chat_id=chat_id, menu_button=button)
-        except TelegramAPIError as exc:
-            # чат удалён, бот заблокирован — остальных это не касается
-            log.warning("Кнопка меню для %s не обновлена: %s", chat_id, exc)
+        outcome = await _set_menu(bot, chat_id, button)
+        if outcome == FLOOD:
+            # остальные упрутся в то же ограничение
+            return False
+        if outcome == RETRY:
+            complete = False
         await asyncio.sleep(PAUSE_SECONDS)
+    return complete
 
 
 async def send(bot: Bot, chat_id: int, text: str) -> Message:
@@ -161,6 +221,11 @@ async def _remember(bot: Bot, chat_id: int, message_id: int, url: str) -> None:
             try:
                 # без reply_markup Telegram убирает клавиатуру у сообщения
                 await bot.edit_message_reply_markup(chat_id=chat_id, message_id=old)
+            except TelegramRetryAfter as exc:
+                # лимит: остальные упрутся в него же, ждать под замком нельзя
+                log.info("Кнопки в чате %s сняты не все: Telegram просит ждать %s с",
+                         chat_id, exc.retry_after)
+                break
             except TelegramAPIError as exc:
                 # «not modified» — кнопки уже нет; удалено или бот заблокирован —
                 # снимать нечего. Сеть — попробуем при следующей отправке.
@@ -179,20 +244,57 @@ async def _remember(bot: Bot, chat_id: int, message_id: int, url: str) -> None:
                 )
                 await session.commit()
 
+        await _repoint_if_moved(bot, chat_id, message_id, url)
+
+
+async def _repoint_if_moved(bot: Bot, chat_id: int, message_id: int, url: str) -> None:
+    """Если пока сообщение запоминали, адрес сменился, — переводит его кнопку сразу.
+
+    Гонка: send() взял адрес и отправил сообщение, а за это время сторож уже
+    обошёл таблицу и переставил кнопки — только нашего сообщения в ней ещё
+    не было. Без этой проверки оно записывалось бы со старым адресом и
+    оставалось мёртвым до следующей смены. Вызывается под _lock, как и обход
+    сторожа, поэтому порядок надёжный: либо обход увидит нашу строку, либо мы
+    увидим новый адрес.
+    """
+    global _recheck
+    current = public_url.current()
+    if not current or current == url:
+        return
+    result = await _point_message(bot, chat_id, message_id, current)
+    where = (AppButton.chat_id == chat_id, AppButton.message_id == message_id)
+    if result in (DONE, GONE):
+        async with SessionLocal() as session:
+            if result == DONE:
+                await session.execute(update(AppButton).where(*where).values(url=current))
+            else:
+                await session.execute(delete(AppButton).where(*where))
+            await session.commit()
+        return
+    # не вышло сейчас (сеть, лимит): строка останется на старом адресе, а
+    # сторож пройдёт по таблице ещё раз
+    _recheck = True
+    log.warning("Кнопка сообщения %s в чате %s осталась на прежнем адресе", message_id, chat_id)
+
 
 async def _point_message(bot: Bot, chat_id: int, message_id: int, url: str) -> str:
-    """Переводит кнопку одного сообщения на адрес -> DONE, GONE или RETRY."""
+    """Переводит кнопку одного сообщения на адрес -> DONE, GONE, RETRY или FLOOD."""
     try:
         await bot.edit_message_reply_markup(
             chat_id=chat_id, message_id=message_id, reply_markup=keyboard(url)
         )
     except TelegramRetryAfter as exc:
-        # Telegram просит подождать — ждём и пробуем ещё раз, один
+        # Короткую просьбу подождать выполняем и пробуем ещё раз, один. Долгую
+        # — нет: мы под _lock, и отправка сообщений простояла бы всё это время.
+        if exc.retry_after > MAX_INLINE_WAIT:
+            return FLOOD
         await asyncio.sleep(exc.retry_after)
         try:
             await bot.edit_message_reply_markup(
                 chat_id=chat_id, message_id=message_id, reply_markup=keyboard(url)
             )
+        except TelegramRetryAfter:
+            return FLOOD
         except TelegramAPIError as again:
             return verdict(again)
     except TelegramAPIError as exc:
@@ -233,6 +335,11 @@ async def point_messages(bot: Bot, url: str) -> bool:
                 elif result == GONE:
                     await session.execute(delete(AppButton).where(*where))
                     forgotten += 1
+                elif result == FLOOD:
+                    # остальные упрутся в то же ограничение: сделанное сохраняем,
+                    # замок отпускаем, повторит сторож (см. main.UrlSync)
+                    complete = False
+                    break
                 else:
                     complete = False
                 await asyncio.sleep(PAUSE_SECONDS)

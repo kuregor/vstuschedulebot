@@ -306,6 +306,7 @@ body::-webkit-scrollbar,
   font-family: inherit; font-size: 13.5px; font-weight: 700;
 }
 .close-btn:active { opacity: 0.85; }
+.close-btn:disabled { opacity: 0.35; cursor: default; }
 
 /* вкладка «Настройки» */
 .set { padding: 14px 14px 96px; display: flex; flex-direction: column; gap: 14px; }
@@ -401,7 +402,8 @@ body::-webkit-scrollbar,
 .note-bar { width: 2px; border-radius: 1px; background: rgba(23, 22, 26, 0.28); flex: none; }
 .note-body { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .note-date { font-family: 'JetBrains Mono', monospace; font-size: 9.5px; font-weight: 700; color: rgba(23, 22, 26, 0.5); }
-.note-text { font-size: 10.5px; font-weight: 600; line-height: 1.35; color: rgba(23, 22, 26, 0.72); text-wrap: pretty; }
+/* pre-wrap: заметку пишут абзацами, и без него переносы строк сливались */
+.note-text { font-size: 10.5px; font-weight: 600; line-height: 1.35; color: rgba(23, 22, 26, 0.72); text-wrap: pretty; white-space: pre-wrap; overflow-wrap: anywhere; }
 
 /* Шапка секции шторки умеет держать подпись справа («выберите дату») и
    кнопку «Удалить» — поэтому flex, а не просто строка текста. */
@@ -444,7 +446,7 @@ body::-webkit-scrollbar,
   border: 1px solid rgba(23, 22, 26, 0.09); background: var(--chip);
   padding: 10px 12px; border-radius: 12px; font-family: inherit;
   font-size: 12.5px; font-weight: 600; line-height: 1.4; color: var(--ink);
-  text-wrap: pretty;
+  text-wrap: pretty; white-space: pre-wrap; overflow-wrap: anywhere;
 }
 .note-view:active { filter: brightness(0.98); }
 
@@ -498,6 +500,8 @@ body::-webkit-scrollbar,
 }
 .rem-preset.on { background: oklch(0.97 0.02 155); border-color: var(--accent); color: var(--ink); }
 .rem-preset:active { filter: brightness(0.97); }
+/* с выбранным временем этот день уже в прошлом */
+.rem-preset.past { opacity: 0.45; }
 
 .rem-card {
   margin-top: 10px; background: var(--card); border: 1px solid rgba(23, 22, 26, 0.08);
@@ -576,6 +580,10 @@ body::-webkit-scrollbar,
 .rem-sum { display: flex; align-items: center; gap: 7px; margin-top: 10px; padding: 0 3px; }
 .rem-sum .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); flex: none; }
 .rem-sum span:last-child { font-size: 11.5px; font-weight: 600; color: var(--accent); text-wrap: pretty; }
+/* Выбранное время уже прошло: «Готово» заблокирована, строка объясняет почему.
+   Цвет — тёплый красный лабы, другого «тревожного» в палитре нет. */
+.rem-sum.past .dot { background: var(--lab); }
+.rem-sum.past span:last-child { color: var(--lab); }
 
 .rem-delete {
   width: 100%; margin-top: 8px; border: 0; background: transparent; cursor: pointer;

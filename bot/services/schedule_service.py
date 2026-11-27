@@ -1,8 +1,8 @@
 """Выборки расписания для API приложения."""
 from __future__ import annotations
 
-from sqlalchemy import select
-from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy import func, literal_column, select
+from sqlalchemy.dialects.postgresql import JSONB, insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -38,21 +38,32 @@ async def ensure_user(session: AsyncSession, telegram_id: int) -> None:
 
 
 async def set_user_group(session: AsyncSession, telegram_id: int, group_id: int) -> None:
-    user = await get_user(session, telegram_id)
-    if user is None:
-        session.add(User(telegram_id=telegram_id, group_id=group_id))
-    else:
-        user.group_id = group_id
+    """Запоминает выбранную группу.
+
+    Одним INSERT ... ON CONFLICT: два параллельных первых запроса человека
+    («прочитал, потом вставил») иначе упирались бы в первичный ключ. Строка
+    обновляется только при настоящей смене группы, как и раньше — совпавший
+    выбор не порождает лишнего UPDATE.
+    """
+    stmt = insert(User).values(telegram_id=telegram_id, group_id=group_id)
+    stmt = stmt.on_conflict_do_update(
+        index_elements=[User.telegram_id],
+        set_={"group_id": stmt.excluded.group_id},
+        where=User.group_id.is_distinct_from(stmt.excluded.group_id),
+    )
+    await session.execute(stmt)
     await session.commit()
 
 
 async def set_user_notify(session: AsyncSession, telegram_id: int, on: bool) -> None:
     """Включает или выключает сообщения об изменениях расписания."""
-    user = await get_user(session, telegram_id)
-    if user is None:
-        session.add(User(telegram_id=telegram_id, notify=on))
-    else:
-        user.notify = on
+    stmt = insert(User).values(telegram_id=telegram_id, notify=on)
+    stmt = stmt.on_conflict_do_update(
+        index_elements=[User.telegram_id],
+        set_={"notify": stmt.excluded.notify},
+        where=User.notify.is_distinct_from(stmt.excluded.notify),
+    )
+    await session.execute(stmt)
     await session.commit()
 
 
@@ -62,17 +73,34 @@ async def set_user_prefs(session: AsyncSession, telegram_id: int, prefs: dict) -
     Ключи, которых в запросе нет, остаются как были: настройка, заведённая
     новой версией приложения, не должна пропадать из-за старой версии,
     оставшейся в кэше другого телефона. Не изменилось ничего — не пишем.
+
+    Слияние делает сама база (`prefs || новые`) внутри ON CONFLICT: с двух
+    устройств сразу можно писать разные ключи, и ни одно не затрёт другое,
+    как затирало бы «прочитал, слил в памяти, записал».
     """
-    user = await get_user(session, telegram_id)
-    merged = {**((user.prefs if user is not None else None) or {}), **prefs}
-    if user is None:
-        session.add(User(telegram_id=telegram_id, prefs=merged))
-    elif user.prefs != merged:
-        user.prefs = merged
-    else:
-        return merged
+    if not prefs:
+        # Нечего дописывать. Строку не заводим и NULL («ещё ничего не
+        # сохраняли») в `{}` не превращаем: по этому признаку приложение
+        # решает, отдавать ли боту свои настройки.
+        user = await get_user(session, telegram_id)
+        return dict((user.prefs if user is not None else None) or {})
+
+    stmt = insert(User).values(telegram_id=telegram_id, prefs=prefs)
+    merged = func.coalesce(User.prefs, literal_column("'{}'::jsonb")).op(
+        "||", return_type=JSONB
+    )(stmt.excluded.prefs)
+    stmt = stmt.on_conflict_do_update(
+        index_elements=[User.telegram_id],
+        set_={"prefs": merged},
+        where=merged.is_distinct_from(User.prefs),
+    ).returning(User.prefs)
+    result = (await session.execute(stmt)).scalar_one_or_none()
     await session.commit()
-    return merged
+    if result is not None:
+        return dict(result)
+    # Условие не сработало: у человека уже ровно такие настройки.
+    user = await get_user(session, telegram_id)
+    return dict((user.prefs if user is not None else None) or {})
 
 
 async def source_stamp(session: AsyncSession, source_id: int | None) -> str:
@@ -83,18 +111,33 @@ async def source_stamp(session: AsyncSession, source_id: int | None) -> str:
     проверке, даже если сайт ответил 304. Поэтому метка годится в основу
     ETag ответа: пока она та же, расписание группы не менялось.
 
+    Две добавки. `date_basis` — отпечаток правил расчёта дат: файл тот же, а
+    даты после перезалива с новыми правилами другие, и без него клиенты
+    получали бы 304 со старыми датами. И `fetched_at` для файлов, у которых
+    сайт не присылает ни ETag, ни Last-Modified: иначе метка была бы
+    постоянной, и такое расписание не обновилось бы у людей никогда.
+
     Запрос лёгкий: одна строка по первичному ключу, без пар и их дат.
     """
     if source_id is None:
         return ""
     row = (
         await session.execute(
-            select(ScheduleSource.etag, ScheduleSource.last_modified).where(
-                ScheduleSource.id == source_id
-            )
+            select(
+                ScheduleSource.etag,
+                ScheduleSource.last_modified,
+                ScheduleSource.date_basis,
+                ScheduleSource.fetched_at,
+            ).where(ScheduleSource.id == source_id)
         )
     ).first()
-    return f"{row[0]}|{row[1]}" if row is not None else ""
+    if row is None:
+        return ""
+    etag, last_modified, date_basis, fetched_at = row
+    stamp = f"{etag or ''}|{last_modified or ''}|{date_basis or ''}"
+    if not etag and not last_modified:
+        stamp += f"|{fetched_at.isoformat() if fetched_at else ''}"
+    return stamp
 
 
 async def lessons_of_group(session: AsyncSession, group_id: int) -> list[Lesson]:
@@ -102,6 +145,6 @@ async def lessons_of_group(session: AsyncSession, group_id: int) -> list[Lesson]
         select(Lesson)
         .where(Lesson.group_id == group_id)
         .options(selectinload(Lesson.dates))
-        .order_by(Lesson.week, Lesson.weekday, Lesson.slot_from)
+        .order_by(Lesson.week, Lesson.weekday, Lesson.slot_from, Lesson.id)
     )
     return list(await session.scalars(stmt))

@@ -21,22 +21,36 @@ import hashlib
 import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
-from typing import Iterable
+from typing import Iterable, NamedTuple
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from ..db.models import Group, Lesson, ScheduleSource
+from ..db.models import Group, Lesson, LessonDate, ScheduleSource
 from .notes_service import fold_subject
 
-# Должность перед фамилией: «доц.», «проф.», «ст.пр.», «ст. преп.», «асс.»,
-# «преп.» — с точкой и без, с пробелом и слитно.
-TITLE = re.compile(r"^(?:доц|проф|ст\.?\s*преп|ст\.?\s*пр|асс|преп)\.?\s*", re.IGNORECASE)
+# Должность, степень или звание перед фамилией: «доц.», «проф.», «ст.пр.»,
+# «ст. преп.», «асс.», «преп.», «зав.каф.», «к.т.н.», «д.ф.-м.н.» — с точкой и
+# без, с пробелом и слитно, через запятую. Слово срезается целиком: после него
+# обязательны точка, пробел, запятая или конец строки, иначе «Доценко»
+# превратилось бы в «енко», а «Ассонов» — в «онов». Одинокое «Ст.» — это
+# «старший»; без точки оно не срезается.
+TITLE = re.compile(
+    r"^(?:"
+    r"доц(?:ент)?|проф(?:ессор)?|ст\.?\s*преп(?:одаватель)?|ст\.?\s*пр"
+    r"|асс(?:истент)?|преп(?:одаватель)?|зав\.?\s*каф|зав(?=\.)|ст(?=\.)"
+    # учёная степень: к.т.н., д.т.н., к.пед.н., д.ф.-м.н.
+    r"|[кд]\.\s*(?:[а-я]{1,5}\.-?\s*){1,3}н(?![а-яё])"
+    r")(?:\.[\s,]*|[\s,]+|$)",
+    re.IGNORECASE,
+)
 # «Е. И.» -> «Е.И.»: пробел между инициалами встречается через раз.
 INITIALS_GAP = re.compile(r"(?<=[А-ЯЁ]\.)\s+(?=[А-ЯЁ]\.?$|[А-ЯЁ]\.[А-ЯЁ])")
 # «А.В» -> «А.В.»: последняя точка тоже теряется.
 INITIALS_TAIL = re.compile(r"(\s[А-ЯЁ]\.[А-ЯЁ])$")
+# «Королева И» -> «Королева И.»: единственный инициал остаётся без точки.
+INITIAL_SINGLE = re.compile(r"(?<=[а-яё])(\s[А-ЯЁ])$")
 # «ГабельченкоН.И.» -> «Габельченко Н.И.»: бывает и без пробела после фамилии.
 SURNAME_GLUED = re.compile(r"(?<=[а-яё])(?=[А-ЯЁ]\.)")
 
@@ -57,20 +71,39 @@ def clean_name(raw: str) -> str:
     name = SURNAME_GLUED.sub(" ", name)
     name = INITIALS_GAP.sub("", name)
     name = INITIALS_TAIL.sub(r"\1.", name)
+    name = INITIAL_SINGLE.sub(r"\1.", name)
     return name
 
 
+def fold_name(value: str) -> str:
+    """Для сравнения имён: регистр и «ё» не в счёт."""
+    return (value or "").casefold().replace("ё", "е")
+
+
 def _surname(name: str) -> str:
-    return name.split(" ", 1)[0].casefold()
+    return fold_name(name.split(" ", 1)[0])
+
+
+def _spelling_rank(name: str) -> tuple:
+    """Какое из написаний одного имени оставить: с явной «ё», не из заглавных, по алфавиту."""
+    return (-(name.count("ё") + name.count("Ё")), name.isupper(), name)
 
 
 def build_names(raws: Iterable[str]) -> dict[str, str]:
     """{строка из файла: имя в приложении} для всех записей преподавателей.
 
-    Сюда же сводятся записи одной фамилией — см. описание модуля.
+    Сюда же сводятся записи одной фамилией — см. описание модуля. «Королёва»
+    и «Королева» — один человек: из двух написаний остаётся то, где «ё»
+    поставлена явно.
     """
     clean = {raw: clean_name(raw) for raw in set(raws)}
     clean = {raw: name for raw, name in clean.items() if name}
+
+    spellings: dict[str, set[str]] = defaultdict(set)
+    for name in clean.values():
+        spellings[fold_name(name)].add(name)
+    best = {key: min(variants, key=_spelling_rank) for key, variants in spellings.items()}
+    clean = {raw: best[fold_name(name)] for raw, name in clean.items()}
 
     full_by_surname: dict[str, set[str]] = defaultdict(set)
     for name in clean.values():
@@ -80,16 +113,67 @@ def build_names(raws: Iterable[str]) -> dict[str, str]:
     out: dict[str, str] = {}
     for raw, name in clean.items():
         if " " not in name:
-            fulls = full_by_surname.get(name.casefold(), set())
+            fulls = full_by_surname.get(fold_name(name), set())
             if len(fulls) == 1:
                 name = next(iter(fulls))
         out[raw] = name
     return out
 
 
-def fold_name(value: str) -> str:
-    """Для поиска: регистр и «ё» не в счёт."""
-    return (value or "").casefold().replace("ё", "е")
+def raws_of(names: dict[str, str], name: str) -> list[str]:
+    """Записи из файлов, которые в приложении называются `name` (регистр и «ё» не в счёт)."""
+    target = fold_name(name)
+    return [raw for raw, clean in names.items() if fold_name(clean) == target]
+
+
+def pair_key(
+    week: int,
+    weekday: int,
+    slot_from: int,
+    slot_to: int | None,
+    start_time: str | None,
+    end_time: str | None,
+    subject: str,
+    lesson_type,
+    room: str | None,
+    dates: Iterable | None,
+) -> tuple:
+    """Ключ одной пары преподавателя; строки с равным ключом — одна пара.
+
+    Тот же набор полей, что в ключе `teacher_json` (bot/webapp/api.py):
+    справочник и расписание обязаны считать пары одинаково, иначе у человека
+    в списке «3 пары», а на экране расписания их четыре. Лекция на поток —
+    строка у каждой группы с одинаковыми полями, и она сливается в одну пару;
+    лабы двух групп в одном слоте с разными датами остаются двумя.
+    """
+    return (
+        week,
+        weekday,
+        slot_from,
+        slot_to,
+        start_time,
+        end_time,
+        fold_subject(subject),
+        getattr(lesson_type, "value", lesson_type),
+        fold_subject(room or ""),
+        tuple(sorted(dates or ())),
+    )
+
+
+class DirectoryRow(NamedTuple):
+    """Строка выборки для справочника; поля после слота можно не задавать."""
+
+    teacher: str
+    subject: str
+    week: int
+    weekday: int
+    slot_from: int
+    slot_to: int | None = None
+    start_time: str | None = None
+    end_time: str | None = None
+    lesson_type: object = None
+    room: str | None = None
+    dates: tuple | None = None
 
 
 @dataclass
@@ -101,41 +185,98 @@ class TeacherSummary:
     subjects: Counter = field(default_factory=Counter)
     titles: dict = field(default_factory=dict)
 
-    def add(self, week: int, weekday: int, slot_from: int, subject: str) -> None:
+    def add(
+        self,
+        week: int,
+        weekday: int,
+        slot_from: int,
+        subject: str,
+        slot_to: int | None = None,
+        start_time: str | None = None,
+        end_time: str | None = None,
+        lesson_type=None,
+        room: str | None = None,
+        dates: Iterable | None = None,
+    ) -> None:
         key = fold_subject(subject)
-        # Поток из нескольких групп на одной лекции — одна пара, а не пять:
-        # место в сетке недель плюс предмет считаются один раз.
-        self.places.add((week, weekday, slot_from, key))
-        self.subjects[key] += 1
+        place = pair_key(
+            week, weekday, slot_from, slot_to, start_time, end_time,
+            subject, lesson_type, room, dates,
+        )  # fmt: skip
         self.titles.setdefault(key, subject.strip())
+        # Поток из нескольких групп на одной лекции — одна пара, а не пять.
+        # Уже учтённую пару не считаем ни в `places`, ни в `subjects`:
+        # иначе предмет потока обгонял бы предметы, у которых пар больше.
+        if place in self.places:
+            return
+        self.places.add(place)
+        self.subjects[key] += 1
 
     def json(self, subjects_limit: int | None = None) -> dict:
-        ordered = [self.titles[key] for key, _ in self.subjects.most_common(subjects_limit)]
+        # Равные счётчики упорядочиваются по названию: порядок строк из БД
+        # без ORDER BY не гарантирован, а ответ кэшируется по ETag.
+        ranked = sorted(self.subjects.items(), key=lambda pair: (-pair[1], pair[0]))
+        ordered = [self.titles[key] for key, _ in ranked[:subjects_limit]]
         return {"name": self.name, "count": len(self.places), "subjects": ordered}
 
 
 def summarize(rows: Iterable[tuple], names: dict[str, str]) -> dict[str, TeacherSummary]:
-    """Строки (преподаватель, предмет, неделя, день, слот) -> справочник по именам."""
+    """Строки справочника (см. `DirectoryRow`) -> справочник по именам.
+
+    Короткая строка из пяти полей (преподаватель, предмет, неделя, день, слот)
+    тоже годится: недостающие поля считаются одинаковыми у всех.
+    """
     out: dict[str, TeacherSummary] = {}
-    for raw, subject, week, weekday, slot_from in rows:
+    for row in rows:
+        raw, subject, *place = DirectoryRow(*row)
         name = names.get(raw)
         if not name:
             continue
         summary = out.get(name)
         if summary is None:
             summary = out[name] = TeacherSummary(name)
-        summary.add(week, weekday, slot_from, subject)
+        week, weekday, slot_from, *rest = place
+        summary.add(week, weekday, slot_from, subject, *rest)
     return out
+
+
+def directory_stmt(group_id: int | None = None):
+    """Запрос справочника: пара с набором дат одной строкой.
+
+    Даты нужны для ключа пары (см. `pair_key`). Собираем их `array_agg` по
+    пересечению, а не JOIN-ом на каждую дату: строк пар несколько тысяч, а
+    дат у них на порядок больше. ORDER BY по id — чтобы при равных пар
+    написание названия предмета не зависело от порядка выдачи БД.
+    """
+    stmt = (
+        select(
+            Lesson.teacher,
+            Lesson.subject,
+            Lesson.week,
+            Lesson.weekday,
+            Lesson.slot_from,
+            Lesson.slot_to,
+            Lesson.start_time,
+            Lesson.end_time,
+            Lesson.lesson_type,
+            Lesson.room,
+            func.array_agg(LessonDate.on_date)
+            .filter(LessonDate.on_date.is_not(None))
+            .label("dates"),
+        )
+        .outerjoin(LessonDate, LessonDate.lesson_id == Lesson.id)
+        .where(Lesson.teacher != "")
+        .group_by(Lesson.id)
+        .order_by(Lesson.id)
+    )
+    if group_id is not None:
+        stmt = stmt.where(Lesson.group_id == group_id)
+    return stmt
 
 
 async def directory_rows(session: AsyncSession, group_id: int | None = None) -> list[tuple]:
     """Преподаватель, предмет и место пары — по всем группам или по одной."""
-    stmt = select(
-        Lesson.teacher, Lesson.subject, Lesson.week, Lesson.weekday, Lesson.slot_from
-    ).where(Lesson.teacher != "")
-    if group_id is not None:
-        stmt = stmt.where(Lesson.group_id == group_id)
-    return [tuple(row) for row in await session.execute(stmt)]
+    return [tuple(row) for row in await session.execute(directory_stmt(group_id))]
 
 
 async def all_names(session: AsyncSession) -> dict[str, str]:
@@ -148,21 +289,26 @@ async def all_names(session: AsyncSession) -> dict[str, str]:
     return build_names(row[0] for row in rows)
 
 
-async def lessons_of_teacher(
-    session: AsyncSession, name: str
-) -> list[tuple[Lesson, str]]:
-    """Пары преподавателя во всех группах: (пара, название группы)."""
-    raws = [raw for raw, clean in (await all_names(session)).items() if clean == name]
-    if not raws:
-        return []
-    stmt = (
+def teacher_lessons_stmt(raws: list[str]):
+    """Пары преподавателя во всех группах. `id` последним ключом — порядок детерминирован."""
+    return (
         select(Lesson, Group.name)
         .join(Group, Group.id == Lesson.group_id)
         .where(Lesson.teacher.in_(raws))
         .options(selectinload(Lesson.dates))
-        .order_by(Lesson.week, Lesson.weekday, Lesson.slot_from, Lesson.start_time)
+        .order_by(Lesson.week, Lesson.weekday, Lesson.slot_from, Lesson.start_time, Lesson.id)
     )
-    return [(lesson, group_name) for lesson, group_name in await session.execute(stmt)]
+
+
+async def lessons_of_teacher(
+    session: AsyncSession, name: str
+) -> list[tuple[Lesson, str]]:
+    """Пары преподавателя во всех группах: (пара, название группы)."""
+    raws = raws_of(await all_names(session), name)
+    if not raws:
+        return []
+    result = await session.execute(teacher_lessons_stmt(raws))
+    return [(lesson, group_name) for lesson, group_name in result]
 
 
 async def catalog_stamp(session: AsyncSession) -> str:
@@ -171,6 +317,11 @@ async def catalog_stamp(session: AsyncSession) -> str:
     Пары одного преподавателя разбросаны по разным файлам, и ответ устаревает,
     когда перевыложили любой из них. ETag и Last-Modified сайта меняются
     только при настоящей правке файла, `date_basis` — при смене правил дат.
+    Для файлов, у которых сайт не присылает ни ETag, ни Last-Modified, в метку
+    входит `fetched_at` (как у `schedule_service.source_stamp`): иначе метка
+    такого файла была бы постоянной, и после перезалива люди получали бы 304
+    со старыми данными. У остальных `fetched_at` не берём — он меняется на
+    каждой проверке, даже при ответе 304, и сбрасывал бы кэш без причины.
     Запрос лёгкий: по строке на файл каталога, без пар.
     """
     rows = await session.execute(
@@ -180,9 +331,16 @@ async def catalog_stamp(session: AsyncSession) -> str:
             ScheduleSource.last_modified,
             ScheduleSource.date_basis,
             ScheduleSource.lessons_count,
+            ScheduleSource.fetched_at,
         )
         .where(ScheduleSource.status == "ok")
         .order_by(ScheduleSource.id)
     )
-    raw = ";".join("|".join(str(part) for part in row) for row in rows)
+    parts = []
+    for source_id, etag, last_modified, date_basis, lessons_count, fetched_at in rows:
+        part = [source_id, etag, last_modified, date_basis, lessons_count]
+        if not etag and not last_modified:
+            part.append(fetched_at.isoformat() if fetched_at else "")
+        parts.append("|".join(str(item) for item in part))
+    raw = ";".join(parts)
     return hashlib.sha1(raw.encode()).hexdigest()[:16]

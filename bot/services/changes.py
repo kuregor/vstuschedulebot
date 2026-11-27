@@ -14,7 +14,7 @@ from __future__ import annotations
 import html
 import re
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 
 from sqlalchemy import select
@@ -154,6 +154,59 @@ def _details(before: LessonSig, after: LessonSig) -> tuple[str, ...]:
     return tuple(out)
 
 
+def _order(sig: LessonSig) -> tuple:
+    """Полный порядок пар под одним ключом: от него не зависит ни выдача базы, ни файла."""
+    return (sig.room, sig.teacher, sig.kind, sig.start, sig.end, sig.dates, sig.origin)
+
+
+def _pair_up(
+    olds: list[LessonSig], news: list[LessonSig], today_iso: str, with_dates: bool
+) -> tuple[list[tuple[LessonSig, LessonSig, tuple[str, ...], str]], list[LessonSig], list[LessonSig]]:
+    """Сопоставляет пары одного ключа -> (правки, убранные, добавленные).
+
+    Сначала точные совпадения: подгруппа, которая не менялась, находит себя
+    в новом файле где бы ни стояла. Парами «по порядку» (zip) получилось бы
+    «аудитория 101 → 102» там, где просто поменялись местами две подгруппы.
+    Оставшиеся сопоставляются по числу отличий — самые похожие первыми.
+    """
+    olds = sorted(olds, key=_order)
+    news = sorted(news, key=_order)
+
+    def diff(was: LessonSig, now: LessonSig) -> tuple[tuple[str, ...], str]:
+        moved = _dates_detail(was, now, today_iso) if with_dates else ""
+        return _details(was, now), moved
+
+    left_new: list[LessonSig] = []
+    for now in news:
+        for i, was in enumerate(olds):
+            if diff(was, now) == ((), ""):
+                del olds[i]
+                break
+        else:
+            left_new.append(now)
+
+    candidates = sorted(
+        (len(d[0]) + bool(d[1]), i, j)
+        for i, was in enumerate(olds)
+        for j, now in enumerate(left_new)
+        for d in [diff(was, now)]
+    )
+    used_old: set[int] = set()
+    used_new: set[int] = set()
+    edits = []
+    for _, i, j in candidates:
+        if i in used_old or j in used_new:
+            continue
+        used_old.add(i)
+        used_new.add(j)
+        details, moved = diff(olds[i], left_new[j])
+        edits.append((olds[i], left_new[j], details, moved))
+
+    removed = [was for i, was in enumerate(olds) if i not in used_old]
+    added = [now for j, now in enumerate(left_new) if j not in used_new]
+    return edits, removed, added
+
+
 def compare(
     before: list[LessonSig],
     after: list[LessonSig],
@@ -164,8 +217,9 @@ def compare(
     """Старые пары против новых -> список изменений, по порядку в сетке.
 
     Один слот держит несколько пар с одним предметом редко, но держит
-    (подгруппы), поэтому под ключом лежит список: одинаковое число строк
-    сравнивается попарно, лишние считаются добавленными или убранными.
+    (подгруппы), поэтому под ключом лежит список. Совпавшие пары молчат, самые
+    похожие из оставшихся читаются как правка, лишние — как добавленные или
+    убранные (см. _pair_up).
 
     with_dates включает сравнение дат занятий. Он выключен по умолчанию и
     поднимается только тогда, когда правила расчёта дат с прошлого импорта
@@ -180,16 +234,15 @@ def compare(
         new_map[sig.key].append(sig)
 
     changes: list[Change] = []
-    for key in set(old_map) | set(new_map):
-        olds, news = old_map.get(key, []), new_map.get(key, [])
-        for was, now in zip(olds, news):
-            details = _details(was, now)
-            moved = _dates_detail(was, now, today_iso) if with_dates else ""
-            if details or moved:
-                changes.append(Change("edit", now, details, moved))
-        for gone in olds[len(news):]:
+    for key in sorted(set(old_map) | set(new_map)):
+        edits, removed, added = _pair_up(
+            old_map.get(key, []), new_map.get(key, []), today_iso, with_dates
+        )
+        for _, now, details, moved in edits:
+            changes.append(Change("edit", now, details, moved))
+        for gone in removed:
             changes.append(Change("remove", gone))
-        for fresh in news[len(olds):]:
+        for fresh in added:
             changes.append(Change("add", fresh))
 
     changes.sort(key=lambda c: (c.lesson.week, c.lesson.weekday, c.lesson.slot_from))
@@ -233,6 +286,31 @@ def is_mass_date_shift(changes: list[Change], lessons_total: int) -> bool:
         return False
     moved = sum(1 for c in changes if c.dates)
     return moved * 2 > lessons_total
+
+
+def without_mass_date_shift(changes: list[Change], lessons_total: int) -> list[Change]:
+    """Список изменений без строк про даты, если даты съехали у половины группы.
+
+    is_mass_date_shift годится только для случая «ничего, кроме дат», а одной
+    настоящей правки в той же группе хватало, чтобы обойти его, — и тогда
+    рассылались все двадцать строк про даты, которых никто не менял. Здесь
+    массовый сдвиг отсеивается отдельно от остального: правки аудиторий,
+    преподавателей, добавленные и убранные пары остаются, а дата у них
+    отбрасывается — она часть того же пересчёта.
+    """
+    if lessons_total <= 0:
+        return changes
+    moved = sum(1 for c in changes if c.kind == "edit" and c.dates)
+    if moved * 2 <= lessons_total:
+        return changes
+    kept: list[Change] = []
+    for change in changes:
+        if change.kind == "edit" and change.dates:
+            if change.details:
+                kept.append(replace(change, dates=""))
+            continue
+        kept.append(change)
+    return kept
 
 
 def summarize(group_name: str, changes: list[Change]) -> str:
@@ -284,7 +362,17 @@ async def snapshot(session, group_ids: list[int]) -> dict[int, list[LessonSig]]:
                 Lesson.room,
                 Lesson.lesson_type,
                 Lesson.date_origin,
-            ).where(Lesson.group_id.in_(group_ids))
+            )
+            .where(Lesson.group_id.in_(group_ids))
+            # Порядок строк фиксируем: подгруппы под одним ключом без него
+            # приходили в произвольном порядке (см. _pair_up).
+            .order_by(
+                Lesson.group_id,
+                Lesson.week,
+                Lesson.weekday,
+                Lesson.slot_from,
+                Lesson.id,
+            )
         )
     )
     # даты отдельным запросом: одним списком на все пары дешевле, чем связь

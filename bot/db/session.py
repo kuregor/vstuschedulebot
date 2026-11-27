@@ -29,10 +29,32 @@ LATE_COLUMNS = [
     "ALTER TABLE users ADD COLUMN IF NOT EXISTS prefs JSONB",
 ]
 
+# Индексы и умолчания, в которых старая база разошлась с моделями. create_all
+# не создаёт индексы у уже существовавших таблиц и не удаляет лишние, поэтому
+# приводим базу к моделям руками. Всё идемпотентно: гоняется при каждом старте.
+INDEX_FIXES = [
+    # Рассылке нужны пользователи группы, а удаление группы (SET NULL) без
+    # индекса обходит всю таблицу users.
+    "CREATE INDEX IF NOT EXISTS ix_users_group_id ON users (group_id)",
+    # В модели индекс есть, но колонку добавляла доливка, и индекса у неё нет.
+    "CREATE INDEX IF NOT EXISTS ix_groups_source_id ON groups (source_id)",
+    # Дубли: ведущий столбец уникального ограничения (uq_lesson_date,
+    # uq_group_name_level, uq_note_place) тот же, поэтому запросы по нему идут
+    # через ограничение, а отдельный индекс лишь замедляет запись.
+    "DROP INDEX IF EXISTS ix_lesson_dates_lesson_id",
+    "DROP INDEX IF EXISTS ix_groups_name",
+    "DROP INDEX IF EXISTS ix_lesson_notes_telegram_id",
+    # Умолчание уже стоит там, где колонку добавила доливка; на свежей базе
+    # его даёт модель. Здесь же выравниваем базы, созданные до server_default.
+    "ALTER TABLE users ALTER COLUMN notify SET DEFAULT TRUE",
+]
+
 
 async def init_db() -> None:
     """Создаёт таблицы, если их ещё нет (для MVP вместо миграций)."""
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
         for statement in LATE_COLUMNS:
+            await conn.execute(text(statement))
+        for statement in INDEX_FIXES:
             await conn.execute(text(statement))

@@ -16,15 +16,22 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_USER: schedule
-      POSTGRES_PASSWORD: schedule
+      # Пароль читается образом ТОЛЬКО при первой инициализации пустого тома.
+      # На живом vstu-pgdata смена переменной ничего не меняет в базе, а бот
+      # начнёт ходить с новым паролем и упадёт. Менять так: сначала
+      #   ALTER USER schedule PASSWORD '...';  (psql в schedule-db)
+      # потом POSTGRES_PASSWORD в .env и DATABASE_URL для host-скриптов там же.
+      # Спецсимволы в пароле ломают DATABASE_URL ниже — без них проще.
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-schedule}
       POSTGRES_DB: schedule
       # чтобы psql внутри контейнера не ломал кириллицу в выводе
       LANG: C.UTF-8
     ports:
       # наружу для host-скриптов (scripts/parse_preview.py, psql с хоста).
       # 5433, потому что 5432 обычно занят локальным PostgreSQL; внутри сети
-      # compose база всё равно db:5432
-      - "5433:5432"
+      # compose база всё равно db:5432. Только на 127.0.0.1: на 0.0.0.0 база
+      # открыта всей локальной сети, а пароль у неё простой
+      - "127.0.0.1:5433:5432"
     volumes:
       # в postgres 18+ монтируем каталог целиком, данные лягут в /var/lib/postgresql/18/docker
       - vstu-pgdata:/var/lib/postgresql
@@ -39,18 +46,27 @@ services:
     build: .
     container_name: schedule-bot
     restart: unless-stopped
+    # tini первым процессом: пересылает SIGTERM боту и подбирает зомби.
+    # Бот на SIGTERM сам останавливает опрос Telegram и веб-сервер
+    init: true
+    # время до SIGKILL: main._shutdown сразу отменяет фоновые задачи (начатый
+    # импорт не дописывается, а откатывается и повторится после запуска), затем
+    # закрывает веб-сервер, сессию бота и движок БД
+    stop_grace_period: 30s
     env_file: .env
     environment:
-      # внутри сети compose база зовётся db:5432 — перекрываем localhost:5433 из .env
-      DATABASE_URL: postgresql+asyncpg://schedule:schedule@db:5432/schedule
+      # внутри сети compose база зовётся db:5432 — перекрываем localhost:5433 из .env;
+      # пароль тот же, что у сервиса db
+      DATABASE_URL: postgresql+asyncpg://schedule:${POSTGRES_PASSWORD:-schedule}@db:5432/schedule
       WEBAPP_HOST: 0.0.0.0
       WEBAPP_PORT: "7070"
     ports:
       # наружу — чтобы приложение можно было открыть с хоста в браузере
       # (для этого в .env нужен WEBAPP_ALLOW_INSECURE=1, и ТОЛЬКО при
       #  остановленном туннеле: иначе API без проверки подписи Telegram
-      #  окажется доступен всем по публичному адресу)
-      - "7070:7070"
+      #  окажется доступен всем по публичному адресу). Только на 127.0.0.1:
+      # туннелю порт не нужен — он ходит в bot:7070 по сети compose
+      - "127.0.0.1:7070:7070"
     volumes:
       # сюда туннель localhost.run кладёт актуальный адрес; бот только читает
       - tunnel-state:/state:ro
@@ -71,24 +87,65 @@ services:
   #   docker compose logs tunnel | findstr lhr.life
   # Постоянный поддомен даёт регистрация ключа на https://admin.localhost.run/
   tunnel:
-    image: alpine:latest
+    # тег закреплён: latest переезжал бы на новый выпуск Alpine сам собой
+    image: alpine:3.24
     container_name: schedule-tunnel
     restart: unless-stopped
     profiles: ["lhr"]
+    # tini первым процессом: без него sh — PID 1 и SIGTERM игнорирует,
+    # docker stop ждал бы 10 секунд и добивал туннель SIGKILL
+    init: true
     # tr -d '\r': скрипт приходит бинд-монтом с Windows, и после копирования
-    # папки или checkout с autocrlf в нём CRLF — sh спотыкается уже на set -u
-    command: ["sh", "-c", "tr -d '\\r' </tunnel.sh >/tmp/tunnel.sh && sh /tmp/tunnel.sh"]
+    # папки или checkout с autocrlf в нём CRLF — sh спотыкается уже на set -u.
+    # exec: скрипт заменяет sh -c и получает сигнал от tini напрямую
+    command: ["sh", "-c", "tr -d '\\r' </tunnel.sh >/tmp/tunnel.sh && exec sh /tmp/tunnel.sh"]
     volumes:
       - ./scripts/tunnel.sh:/tunnel.sh:ro
       # приватный ключ, зарегистрированный на admin.localhost.run: с ним
-      # поддомен постоянный. Файла нет — туннель поднимается анонимно
+      # поддомен постоянный. Файла нет — туннель поднимается анонимно.
+      # Docker при этом создаёт на месте файла пустой КАТАЛОГ
+      # secrets/lhr_ed25519; tunnel.sh это замечает и пишет в лог. Монтировать
+      # весь secrets/ вместо файла нельзя: там лежат и ключи Cloudflare
       - ./secrets/lhr_ed25519:/key:ro
       - tunnel-state:/state
     depends_on:
       bot:
         condition: service_healthy
 
+  # Профиль domain — свой сервер с доменом вместо туннеля. Caddy сам получает
+  # сертификат Let's Encrypt для DOMAIN и проксирует HTTPS в bot:7070. Нужны
+  # A-запись домена на IP сервера и открытые 80 и 443: по 80 Let's Encrypt
+  # проверяет владение доменом. В .env при этом COMPOSE_PROFILES=domain,
+  # DOMAIN=имя и WEBAPP_URL=https://имя — адрес постоянный, туннель не нужен.
+  caddy:
+    # тег закреплён, как и у остальных образов
+    image: caddy:2.10.2-alpine
+    container_name: schedule-caddy
+    restart: unless-stopped
+    profiles: ["domain"]
+    environment:
+      # не ${DOMAIN:?}: compose подставляет переменные во всём файле, и без
+      # DOMAIN падал бы и запуск с туннелем, где caddy не нужен
+      DOMAIN: ${DOMAIN:-}
+    ports:
+      - "80:80"
+      - "443:443"
+      # HTTP/3
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      # сертификаты: без тома Caddy запрашивал бы новый при каждом
+      # пересоздании и упёрся бы в лимиты Let's Encrypt
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      bot:
+        condition: service_healthy
+
 volumes:
+  # сертификаты и состояние Caddy (профиль domain)
+  caddy-data:
+  caddy-config:
   # имя тома не трогаю: в нём лежит уже загруженное расписание,
   # переименование создало бы пустой том
   vstu-pgdata:

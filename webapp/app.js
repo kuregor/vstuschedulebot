@@ -19,8 +19,14 @@ const DOW_FULL = ["понедельник", "вторник", "среда", "ч�
 
 const state = {
   tab: "list", filter: "both", data: null, lessons: new Map(), sheet: null,
-  // экран настроек: каталог сайта, открытая шторка выбора и то, что в ней листают
-  settings: null, picker: null, level: "", faculty: "", busy: false,
+  // Второй слой поверх шторки (напоминание): функция, которая его закрывает
+  // без сохранения. Нужна кнопке «Назад» — она закрывает верхний слой.
+  layer: null,
+  // Экран настроек: каталог сайта и то, что в нём листают. busy — текст
+  // загрузки, пока идёт выбор файла или группы: на это время повторный выбор
+  // не открывается, а экран настроек показывает загрузку, кто бы его ни
+  // перерисовал.
+  settings: null, level: "", faculty: "", busy: "",
   // «Реальные пары»: показывать только те, что идут на ближайшем повторении
   // недели, — см. realLessons(). Выбор с экрана настроек; хранит его бот, на
   // устройстве копия — см. «личные настройки».
@@ -30,8 +36,8 @@ const state = {
   // на экране: пока идёт запрос, экран перерисовывают и другие (пришли
   // настройки от бота), и показать он должен то же самое.
   pending: false, failure: "",
-  // заметки: ключ «id пары|дата» -> текст; дата выбранная в шторке пары
-  notes: {}, sheetDate: "",
+  // заметки: ключ «id пары|дата» -> {text, remind}
+  notes: {},
   // Режим преподавателя: чьё расписание открыто вместо группы. Пусто — своя
   // группа. tdata/tlessons — то же, что data/lessons, но для преподавателя;
   // terror — почему его расписание не загрузилось. teachers — справочник
@@ -59,9 +65,92 @@ const haptic = (style = "light") => tg?.HapticFeedback?.impactOccurred?.(style);
    тем, что человек сам перезапускал мини-апп по нескольку раз.
 
    Ответ 4xx повторять бессмысленно: это отказ по существу (не та подпись
-   Telegram, нет такого файла), а не потеря пакета. */
+   Telegram, нет такого файла), а не потеря пакета. Исключения — 408 и 429:
+   сервер не дождался запроса или просит подождать, это как раз временное.
+
+   POST повторяется, только если вызывающий явно сказал, что повтор безвреден
+   (retry: true): запрос мог дойти и выполниться, а ответ — потеряться.
+   Тяжёлые ручки получают свой таймаут (timeout): POST /api/source на
+   незагруженном файле качает его с сайта прямо в запросе, и за 7 секунд это
+   не успевает — раньше клиент трижды перезапускал скачивание и сообщал, что
+   «сменился адрес». */
 const API_TIMEOUT_MS = 7000;
 const API_ATTEMPTS = 3;
+// каталог сайта на пустой базе читается прямо в запросе настроек
+const SETTINGS_TIMEOUT_MS = 30000;
+// файл расписания скачивается и разбирается прямо в запросе выбора курса
+const SOURCE_TIMEOUT_MS = 90000;
+// справочник преподавателей сводится по всем файлам сразу
+const TEACHERS_TIMEOUT_MS = 20000;
+
+/* ── хранилище на устройстве ───────────────────────────────────────
+
+   Все ключи привязаны к аккаунту Telegram. Адрес страницы у приложения
+   общий для всех, кто открывает его на этом устройстве (два аккаунта в
+   одном Telegram), и без привязки второй видел бы заметки и расписание
+   первого, а то и отправлял бы боту его настройки. Без подписи Telegram
+   (отладка в обычном браузере) — отдельный угол «guest».
+
+   localStorage бывает недоступен (приватный режим, запрет на данные сайтов)
+   и тогда бросает при любом обращении — поэтому все обращения молчаливые:
+   без него приложение просто работает через сеть. */
+const USER_SCOPE = String(tg?.initDataUnsafe?.user?.id || "guest");
+const storeKey = (name) => `vstu.${USER_SCOPE}.${name}`;
+// Ключи прежних версий, без привязки к аккаунту: чьи они — уже не узнать,
+// поэтому не переносим, а удаляем. Всё это копии, истина у бота.
+const LEGACY_KEYS = ["vstu.schedule", "vstu.real", "vstu.notes", "vstu.teacher",
+  "vstu.teachers.cache", "vstu.teachers.dir", "vstu.teacher.cache", "vstu.prefs.dirty"];
+
+function storeGet(name) {
+  try {
+    return localStorage.getItem(storeKey(name));
+  } catch (err) {
+    return null;
+  }
+}
+
+/* Возвращает false, если записать не вышло (переполнен или запрещён). */
+function storeSet(name, value) {
+  try {
+    localStorage.setItem(storeKey(name), value);
+    return true;
+  } catch (err) {
+    return false;
+  }
+}
+
+function storeDrop(name) {
+  try {
+    localStorage.removeItem(storeKey(name));
+  } catch (err) {
+    /* см. выше */
+  }
+}
+
+function readJson(name) {
+  try {
+    return JSON.parse(storeGet(name) || "null");
+  } catch (err) {
+    return null;  // битая запись — как будто её нет
+  }
+}
+
+const writeJson = (name, value) => storeSet(name, JSON.stringify(value));
+
+function dropLegacyKeys() {
+  try {
+    LEGACY_KEYS.forEach((key) => localStorage.removeItem(key));
+  } catch (err) {
+    /* см. выше */
+  }
+}
+
+/* Версия формата кэшей на устройстве. Кэш хранит ответы сервера как есть, и
+   если структура JSON поменялась, старый ответ уронил бы отрисовку ещё до
+   запроса к серверу — вечным спиннером. Чужая версия читается как пустой
+   кэш. Поднимай вместе с SCHEDULE_FORMAT_VERSION в bot/webapp/api.py, когда
+   клиент начинает ждать от ответов другого. */
+const CACHE_FORMAT = 2;
 
 /* ── кэш расписания на устройстве ──────────────────────────────────
 
@@ -76,61 +165,52 @@ const API_ATTEMPTS = 3;
    переподключении, и запросы из уже открытого окна уходят в никуда; теперь
    на экране в этот момент остаётся расписание из кэша, а не ошибка.
 
-   localStorage бывает недоступен (приватный режим, запрет на данные сайтов)
-   и тогда бросает при любом обращении — поэтому все три функции молчаливые:
-   без кэша приложение просто работает как раньше. */
-const CACHE_KEY = "vstu.schedule";
+   Ящик кэша: {format, etag, checkedAt, data}. */
+const CACHE_KEY = "schedule";
 // Пока кэш моложе этого срока, сервер не спрашиваем вовсе: приложение часто
 // сворачивают и открывают снова, и такие серии запросов ничего не приносят.
 const CACHE_TRUST_MS = 5 * 60 * 1000;
 const NOT_MODIFIED = Symbol("not-modified");
 
+/* Сутки по часам устройства: «2026-10-04». */
+const localIso = (ms = Date.now()) => {
+  const at = new Date(ms);
+  return iso(at.getFullYear(), at.getMonth() + 1, at.getDate());
+};
+
+/* Можно ли не спрашивать сервер. Кроме возраста — те же ли сутки: в ответе
+   лежит «сегодня» (подсветка дня, ближайшие даты), и проверенный в 23:58
+   кэш в 00:01 уже врёт, хотя ему три минуты. */
+const trusted = (box) => Date.now() - box.checkedAt < CACHE_TRUST_MS
+  && Date.now() >= box.checkedAt && localIso(box.checkedAt) === localIso();
+
+/* Ящик годится, если он нашего формата и в нём то, без чего отрисовка
+   упадёт. looksLike — проверка самих данных под конкретный ответ. */
+const validBox = (box, looksLike) => !!box && box.format === CACHE_FORMAT
+  && !!box.etag && typeof box.checkedAt === "number" && !!box.data && looksLike(box.data);
+
+const scheduleShape = (data) => Array.isArray(data.weeks) && Array.isArray(data.months)
+  && !!data.semester && !!data.group && !!data.index;
+
 function readCache() {
-  try {
-    const box = JSON.parse(localStorage.getItem(CACHE_KEY) || "null");
-    return box && box.data && box.etag ? box : null;
-  } catch (err) {
-    return null;
-  }
+  const box = readJson(CACHE_KEY);
+  return validBox(box, scheduleShape) ? box : null;
 }
 
 function writeCache(box) {
-  try {
-    localStorage.setItem(CACHE_KEY, JSON.stringify(box));
-  } catch (err) {
-    /* переполнен или запрещён — обойдёмся без кэша */
-  }
+  // переполнен или запрещён — обойдёмся без кэша
+  writeJson(CACHE_KEY, Object.assign({ format: CACHE_FORMAT }, box));
 }
 
-function dropCache() {
-  try {
-    localStorage.removeItem(CACHE_KEY);
-  } catch (err) {
-    /* см. выше */
-  }
-}
+const dropCache = () => storeDrop(CACHE_KEY);
 
 /* Режим показа списка — выбор с экрана настроек. Хранится отдельно от кэша
    расписания: переключение не должно ронять сам кэш и заставлять приложение
-   идти в сеть. Обращения молчаливые по той же причине, что и у кэша.
-   Это копия на устройстве, сам выбор хранит бот — см. «личные настройки». */
-const REAL_KEY = "vstu.real";
-
-function readReal() {
-  try {
-    return localStorage.getItem(REAL_KEY) === "1";
-  } catch (err) {
-    return false;
-  }
-}
-
-function writeReal(on) {
-  try {
-    localStorage.setItem(REAL_KEY, on ? "1" : "0");
-  } catch (err) {
-    /* см. выше */
-  }
-}
+   идти в сеть. Это копия на устройстве, сам выбор хранит бот — см. «личные
+   настройки». */
+const REAL_KEY = "real";
+const readReal = () => storeGet(REAL_KEY) === "1";
+const writeReal = (on) => storeSet(REAL_KEY, on ? "1" : "0");
 
 /* Заметки к парам. Ключ — «id пары|дата», как их присылает сервер: заметка
    висит на конкретном занятии конкретного числа, а не на паре вообще.
@@ -139,24 +219,14 @@ function writeReal(on) {
    своего кэша мгновенно, и заметки должны появиться вместе с ним, а не через
    секунду после ответа сервера. Дальше список перезаписывается ответом
    /api/notes — он и есть истина. */
-const NOTES_KEY = "vstu.notes";
+const NOTES_KEY = "notes";
 
 function readNotes() {
-  try {
-    const box = JSON.parse(localStorage.getItem(NOTES_KEY) || "null");
-    return box && typeof box === "object" ? box : {};
-  } catch (err) {
-    return {};
-  }
+  const box = readJson(NOTES_KEY);
+  return box && typeof box === "object" && !Array.isArray(box) ? box : {};
 }
 
-function writeNotes(notes) {
-  try {
-    localStorage.setItem(NOTES_KEY, JSON.stringify(notes));
-  } catch (err) {
-    /* переполнен или запрещён — обойдёмся без кэша */
-  }
-}
+const writeNotes = (notes) => writeJson(NOTES_KEY, notes);
 
 /* Открытый преподаватель переживает перезапуск приложения: им пользуются и
    сами преподаватели, которым своя группа ни к чему. Как и «Реальные пары»,
@@ -171,84 +241,58 @@ function writeNotes(notes) {
 
    Справочник для шторки выбора кэшируется отдельно, по группе: от неё
    зависит список «ведут у группы». */
-const TEACHER_KEY = "vstu.teacher";
-const TEACHERS_CACHE_KEY = "vstu.teachers.cache";
+const TEACHER_KEY = "teacher";
+const TEACHERS_CACHE_KEY = "teachers.cache";
 const TEACHERS_CACHE_SIZE = 6;
-const DIRECTORY_KEY = "vstu.teachers.dir";
-// прежний формат — одна ячейка на последнего преподавателя
-const LEGACY_TEACHER_CACHE_KEY = "vstu.teacher.cache";
+const DIRECTORY_KEY = "teachers.dir";
 
-function readTeacher() {
-  try {
-    return localStorage.getItem(TEACHER_KEY) || "";
-  } catch (err) {
-    return "";
-  }
-}
+const readTeacher = () => storeGet(TEACHER_KEY) || "";
+const writeTeacher = (name) => (name ? storeSet(TEACHER_KEY, name) : storeDrop(TEACHER_KEY));
 
-function writeTeacher(name) {
-  try {
-    if (name) localStorage.setItem(TEACHER_KEY, name);
-    else localStorage.removeItem(TEACHER_KEY);
-  } catch (err) {
-    /* см. выше */
-  }
-}
+const teacherShape = (data) => Array.isArray(data.weeks) && Array.isArray(data.months)
+  && !!data.teacher && !!data.semester && !!data.index;
+const directoryShape = (data) => Array.isArray(data.teachers) && Array.isArray(data.mine);
 
-/* {имя: {etag, checkedAt, usedAt, data}} */
+/* {имя: {format, etag, checkedAt, usedAt, data}} */
 function readTeacherBoxes() {
-  try {
-    const all = JSON.parse(localStorage.getItem(TEACHERS_CACHE_KEY) || "null");
-    return all && typeof all === "object" ? all : {};
-  } catch (err) {
-    return {};
-  }
+  const all = readJson(TEACHERS_CACHE_KEY);
+  return all && typeof all === "object" && !Array.isArray(all) ? all : {};
 }
 
 function readTeacherCache(name) {
   const box = readTeacherBoxes()[name];
-  return box && box.data && box.etag ? box : null;
+  return validBox(box, teacherShape) ? box : null;
 }
 
 /* Запись заодно отмечает, что преподавателя открывали сейчас: по этой
    отметке и решается, кого вытеснить. */
 function writeTeacherCache(name, box) {
   const all = readTeacherBoxes();
-  all[name] = Object.assign({}, box, { usedAt: Date.now() });
+  all[name] = Object.assign({ format: CACHE_FORMAT }, box, { usedAt: Date.now() });
   Object.keys(all)
     .sort((a, b) => (all[b].usedAt || 0) - (all[a].usedAt || 0))
     .slice(TEACHERS_CACHE_SIZE)
     .forEach((old) => delete all[old]);
-  try {
-    localStorage.removeItem(LEGACY_TEACHER_CACHE_KEY);
-    localStorage.setItem(TEACHERS_CACHE_KEY, JSON.stringify(all));
-  } catch (err) {
-    // Места не хватило на всех — оставляем хотя бы открытого сейчас.
-    try {
-      localStorage.setItem(TEACHERS_CACHE_KEY, JSON.stringify({ [name]: all[name] }));
-    } catch (again) {
-      /* переполнен или запрещён — обойдёмся без кэша */
-    }
-  }
+  // Места не хватило на всех — оставляем хотя бы открытого сейчас.
+  if (!writeJson(TEACHERS_CACHE_KEY, all)) writeJson(TEACHERS_CACHE_KEY, { [name]: all[name] });
 }
 
-/* Справочник для шторки выбора: {group, etag, checkedAt, data}. */
+function dropTeacherCache(name) {
+  const all = readTeacherBoxes();
+  if (!(name in all)) return;
+  delete all[name];
+  writeJson(TEACHERS_CACHE_KEY, all);
+}
+
+/* Справочник для шторки выбора: {format, group, etag, checkedAt, data}. */
 function readDirectory(group) {
-  try {
-    const box = JSON.parse(localStorage.getItem(DIRECTORY_KEY) || "null");
-    return box && box.group === group && box.etag && box.data ? box : null;
-  } catch (err) {
-    return null;
-  }
+  const box = readJson(DIRECTORY_KEY);
+  return validBox(box, directoryShape) && box.group === group ? box : null;
 }
 
-function writeDirectory(box) {
-  try {
-    localStorage.setItem(DIRECTORY_KEY, JSON.stringify(box));
-  } catch (err) {
-    /* см. выше */
-  }
-}
+const writeDirectory = (box) =>
+  writeJson(DIRECTORY_KEY, Object.assign({ format: CACHE_FORMAT }, box));
+const dropDirectory = () => storeDrop(DIRECTORY_KEY);
 
 /* ── личные настройки: хранит бот, на устройстве копия ─────────────
 
@@ -258,50 +302,69 @@ function writeDirectory(box) {
    настройки обнулялись. Теперь их хранит бот (/api/prefs), а копия на
    устройстве нужна для первого кадра — чтобы экран сразу был правильным.
 
-   Правка уходит боту сразу. Не дошла — на устройстве остаётся пометка «не
-   отправлено», и при следующем запуске настройки отсюда отправляются снова,
-   а не затираются прежними с сервера. Без пометки при запуске главнее бот:
-   настройки могли поменять с другого телефона. */
-const PREFS_DIRTY_KEY = "vstu.prefs.dirty";
+   Правка уходит боту сразу и только своим ключом: бот дописывает настройки,
+   а не заменяет (см. /api/prefs), поэтому «Реальные пары» не затирают
+   преподавателя, о котором устройство ещё не знает. Раньше каждая отправка
+   несла настройки целиком, и на новом поддомене (localStorage пуст)
+   переключатель до ответа сверки стирал у бота открытого преподавателя.
 
-function prefsDirty() {
-  try {
-    return localStorage.getItem(PREFS_DIRTY_KEY) === "1";
-  } catch (err) {
-    return false;
-  }
+   Не дошла — правка остаётся в списке неотправленных (он же лежит на
+   устройстве), и при следующем запуске уходит снова, а не затирается
+   прежним значением с сервера. Остальные ключи при запуске берутся у бота:
+   их могли поменять с другого телефона. */
+const PREFS_KEYS = ["real", "teacher"];
+const PREFS_PENDING_KEY = "prefs.pending";
+
+/* Неотправленные правки {ключ: значение}. Держим в памяти, а на устройство
+   кладём копию: без localStorage очередь всё равно должна работать. */
+let prefsPending = (() => {
+  const box = readJson(PREFS_PENDING_KEY);
+  return box && typeof box === "object" && !Array.isArray(box) ? box : {};
+})();
+
+function savePending() {
+  if (Object.keys(prefsPending).length) writeJson(PREFS_PENDING_KEY, prefsPending);
+  else storeDrop(PREFS_PENDING_KEY);
 }
 
-function markPrefs(dirty) {
-  try {
-    if (dirty) localStorage.setItem(PREFS_DIRTY_KEY, "1");
-    else localStorage.removeItem(PREFS_DIRTY_KEY);
-  } catch (err) {
-    /* см. выше */
-  }
-}
-
-/* Правки уходят по одной, и каждая несёт настройки целиком — какими они
-   стали к моменту отправки. Поэтому быстрые переключения подряд не придут к
-   боту в перевёрнутом порядке, а накопившиеся в очереди схлопываются в одну
-   отправку. */
-let prefsQueue = Promise.resolve();
+/* Номер последней правки каждого ключа — по нему сверка понимает, что
+   человек успел что-то переключить, пока шёл ответ бота. */
 let prefsEdits = 0;
+const prefsEditedAt = {};
+let prefsQueue = Promise.resolve();
 
-function pushPrefs() {
-  const edit = ++prefsEdits;
-  markPrefs(true);
+function pushPrefs(...keys) {
+  keys.forEach((key) => {
+    prefsPending[key] = state[key];
+    prefsEditedAt[key] = ++prefsEdits;
+  });
+  savePending();
+  sendPrefs();
+}
+
+/* Отправки идут строго по одной: быстрые переключения подряд не придут к
+   боту в перевёрнутом порядке, а накопившиеся в очереди уйдут одним
+   запросом — следующий заход очереди найдёт список уже пустым. */
+function sendPrefs() {
   prefsQueue = prefsQueue.then(async () => {
-    if (edit !== prefsEdits) return;  // следом правка новее — она и отправит всё
+    const batch = Object.assign({}, prefsPending);
+    if (!Object.keys(batch).length) return;
     try {
       await api("/api/prefs", {
         method: "POST",
-        body: JSON.stringify({ real: state.real, teacher: state.teacher }),
+        body: JSON.stringify(batch),
+        retry: true,  // значения абсолютные, а очередь последовательная
       });
-      if (edit === prefsEdits) markPrefs(false);
     } catch (err) {
-      /* связи нет — пометка остаётся, отправим при следующем запуске */
+      // связи нет — правки остаются в списке, отправим при следующем запуске
+      console.warn("настройки не отправлены:", err);
+      return;
     }
+    // снимаем только то, что не успели поменять снова за время запроса
+    Object.keys(batch).forEach((key) => {
+      if (prefsPending[key] === batch[key]) delete prefsPending[key];
+    });
+    savePending();
   });
 }
 
@@ -309,44 +372,49 @@ function pushPrefs() {
    крошечный и обычно приходит первым, так что экран сразу рисуется с
    правильными настройками. */
 async function syncPrefs() {
-  if (prefsDirty()) {
-    pushPrefs();
-    return;
-  }
-  const edits = prefsEdits;
+  // недошедшее с прошлого запуска — отправляем, у бота оно старее
+  sendPrefs();
+  const since = prefsEdits;
   let data;
   try {
     data = await api("/api/prefs");
   } catch (err) {
     return;  // без связи остаёмся на копии с устройства
   }
-  // Пока шёл ответ, человек успел что-то переключить — его правка новее.
-  if (edits !== prefsEdits) return;
-  if (!data.prefs) {
-    // Бот о настройках ещё не знает — первый запуск этой версии. Отдаём ему
-    // копию с устройства, а не затираем её пустыми.
-    pushPrefs();
-    return;
-  }
-  adoptPrefs(data.prefs);
+  // Главнее ответа бота: неотправленные правки и всё, что человек успел
+  // переключить, пока шёл ответ.
+  const mine = new Set(PREFS_KEYS.filter((key) =>
+    key in prefsPending || (prefsEditedAt[key] || 0) > since));
+  const prefs = data && data.prefs && typeof data.prefs === "object" ? data.prefs : {};
+  // Ключа у бота нет — первый запуск этой версии или настройку ещё ни разу
+  // не трогали. Отдаём ему копию с устройства, а не затираем её пустой.
+  const unknown = PREFS_KEYS.filter((key) => !mine.has(key) && !(key in prefs));
+  adoptPrefs(prefs, mine);
+  if (unknown.length) pushPrefs(...unknown);
 }
 
-/* Настройки от бота — на экран и в копию на устройстве. */
-function adoptPrefs(prefs) {
-  const real = prefs.real === true;
-  const teacher = typeof prefs.teacher === "string" ? prefs.teacher : "";
-  if (real === state.real && teacher === state.teacher) return;
-  state.real = real;
-  writeReal(real);
-  const reload = teacher !== state.teacher && !!teacher;
-  if (teacher !== state.teacher) {
-    state.teacher = teacher;
+/* Настройки от бота — на экран и в копию на устройстве. skip — ключи, где
+   правка с устройства новее и ответ бота уже не в счёт. */
+function adoptPrefs(prefs, skip) {
+  let changed = false;
+  if (!skip.has("real") && typeof prefs.real === "boolean" && prefs.real !== state.real) {
+    state.real = prefs.real;
+    writeReal(state.real);
+    changed = true;
+  }
+  let reload = false;
+  if (!skip.has("teacher") && typeof prefs.teacher === "string"
+      && prefs.teacher !== state.teacher) {
+    state.teacher = prefs.teacher;
     state.tdata = null;
     state.terror = "";
-    writeTeacher(teacher);
+    writeTeacher(state.teacher);
+    reload = !!state.teacher;
+    changed = true;
   }
+  if (!changed) return;
   render();
-  if (reload) loadTeacher(teacher);
+  if (reload) loadTeacher(state.teacher);
 }
 
 /* Что сейчас на экране: расписание преподавателя или группы. В настройках
@@ -389,9 +457,20 @@ function notesOfLesson(lesson) {
     .filter((item) => item.text || item.remind);
 }
 
+/* Номера запросов и правок заметок. Ответы /api/notes приходят в любом
+   порядке: запоздавший ответ прежней группы не должен лечь поверх нового, а
+   ответ, запрошенный до правки, — откатить её на экране. */
+let notesTicket = 0;
+let notesEdits = 0;
+const notesEditedAt = new Map();
+
+/* Возвращает true, если заметки на экране поменялись и их стоит перерисовать. */
 async function loadNotes(groupId = "") {
+  const ticket = ++notesTicket;
+  const since = notesEdits;
   const query = groupId ? `?group_id=${groupId}` : "";
   const data = await api(`/api/notes${query}`);
+  if (ticket !== notesTicket) return false;  // следом ушёл запрос новее
   const notes = {};
   (data.notes || []).forEach((item) => {
     notes[noteKey(item.lesson_id, item.date)] = {
@@ -399,8 +478,15 @@ async function loadNotes(groupId = "") {
       remind: item.remind || "",
     };
   });
+  // Правки, сделанные после запроса, ответ ещё не видел — они главнее.
+  notesEditedAt.forEach((edit, key) => {
+    if (edit <= since) return;
+    if (state.notes[key]) notes[key] = state.notes[key];
+    else delete notes[key];
+  });
   state.notes = notes;
   writeNotes(notes);
+  return true;
 }
 
 /* Запись заметки или напоминания. Пустое значение сервер понимает как
@@ -420,14 +506,24 @@ async function saveNotePart(lessonId, iso, field, value, path) {
   if (field === "text" && !clean) after.remind = "";
   if (after.text || after.remind) state.notes[key] = after;
   else delete state.notes[key];
+  const edit = ++notesEdits;
+  notesEditedAt.set(key, edit);
   writeNotes(state.notes);
   render();
 
   const body = { lesson_id: lessonId, date: iso };
   body[field === "text" ? "text" : "at"] = clean;
   try {
+    // Без повторов: запоздавший повтор старой правки лёг бы поверх новой.
     await api(path, { method: "POST", body: JSON.stringify(body) });
   } catch (err) {
+    // Откатываем, только если следом не было правки новее: иначе вернули бы
+    // на экран то, что человек уже переписал.
+    if (notesEditedAt.get(key) !== edit) {
+      showToast((field === "text" ? "Заметка" : "Напоминание")
+        + " не сохранилось: " + explainFailure(err));
+      return;
+    }
     if (before.text || before.remind) state.notes[key] = before;
     else delete state.notes[key];
     writeNotes(state.notes);
@@ -442,35 +538,96 @@ const saveNote = (lessonId, iso, text) =>
 const saveRemind = (lessonId, iso, at) =>
   saveNotePart(lessonId, iso, "remind", at, "/api/reminder");
 
+/* Коротко о статусе — когда сервер не сказал ничего внятного сам. */
+const STATUS_TEXT = {
+  401: "Telegram не подтвердил вход",
+  404: "не найдено",
+  408: "сервер не дождался запроса",
+  429: "слишком много запросов — подождите немного",
+  502: "сервер недоступен",
+  503: "сервер недоступен",
+  504: "сервер не ответил вовремя",
+};
+
+/* Ошибка из ответа не-2xx. Сервер пишет причину текстом или JSON
+   ({error | message, reason}); туннель на 5xx присылает целую HTML-страницу —
+   её на экран не выводим, только короткое сообщение по статусу. */
+async function failureOf(resp) {
+  let raw = "";
+  try {
+    raw = (await resp.text()).trim();
+  } catch (err) {
+    /* тело не дочиталось — хватит статуса */
+  }
+  let message = "";
+  let reason = "";
+  if (raw.startsWith("{")) {
+    try {
+      const body = JSON.parse(raw);
+      reason = typeof body.reason === "string" ? body.reason : "";
+      message = [body.error, body.message, body.text].find((v) => typeof v === "string") || "";
+    } catch (err) {
+      /* не JSON — ниже возьмём статус */
+    }
+  } else if (!raw.startsWith("<")) {
+    message = raw;
+  }
+  if (!message || message.length > 200) {
+    message = STATUS_TEXT[resp.status]
+      || (resp.status >= 500 ? `ошибка сервера (${resp.status})` : `ошибка ${resp.status}`);
+  }
+  const err = new Error(message);
+  err.status = resp.status;
+  err.reason = reason;
+  // Временное — только 408, 429 и 5xx; остальные 4xx — отказ по существу.
+  err.final = resp.status >= 400 && resp.status < 500
+    && resp.status !== 408 && resp.status !== 429;
+  if (resp.status === 429) {
+    const wait = Number(resp.headers.get("Retry-After"));
+    err.waitMs = Number.isFinite(wait) && wait > 0 ? Math.min(wait, 10) * 1000 : 2000;
+  }
+  return err;
+}
+
+/* options сверх обычных fetch: timeout — свой таймаут в мс, retry — можно
+   ли повторять POST (GET повторяется всегда). */
 async function api(path, options = {}) {
+  const { timeout = API_TIMEOUT_MS, retry, ...init } = options;
+  const method = (init.method || "GET").toUpperCase();
+  const attempts = method === "GET" || retry ? API_ATTEMPTS : 1;
   let lastError;
-  for (let attempt = 1; attempt <= API_ATTEMPTS; attempt++) {
+  for (let attempt = 1; attempt <= attempts; attempt++) {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), API_TIMEOUT_MS);
+    const timer = setTimeout(() => controller.abort(), timeout);
     try {
       const headers = Object.assign(
-        { "Content-Type": "application/json" }, options.headers || {});
+        { "Content-Type": "application/json" }, init.headers || {});
       if (tg?.initData) headers["X-Telegram-Init-Data"] = tg.initData;
       const resp = await fetch(path,
-        Object.assign({}, options, { headers, signal: controller.signal }));
+        Object.assign({}, init, { headers, signal: controller.signal }));
       // 304 — расписание не менялось, тела в ответе нет. Проверка идёт до
       // resp.ok: там только 200-299, и иначе этот ответ ушёл бы в ошибку.
       if (resp.status === 304) return NOT_MODIFIED;
-      if (!resp.ok) {
-        const err = new Error(await resp.text() || resp.statusText);
-        err.final = resp.status >= 400 && resp.status < 500;
-        throw err;
+      if (!resp.ok) throw await failureOf(resp);
+      try {
+        return await resp.json();
+      } catch (bad) {
+        // 200 с HTML вместо JSON — заглушка туннеля; текст разбора не нужен
+        if (bad.name === "AbortError") throw bad;
+        throw new Error("сервер прислал непонятный ответ");
       }
-      return await resp.json();
     } catch (err) {
-      lastError = err.name === "AbortError"
-        ? new Error("сервер не ответил вовремя")
-        : err;
-      if (err.final || attempt === API_ATTEMPTS) break;
+      if (err.name === "AbortError") {
+        lastError = new Error("сервер не ответил вовремя");
+        lastError.timeout = true;
+      } else {
+        lastError = err;
+      }
+      if (err.final || attempt === attempts) break;
       // Экран ждёт молча почти двадцать секунд — говорим, что происходит,
       // иначе повторы неотличимы от зависания.
       document.dispatchEvent(new CustomEvent("api-retry", { detail: attempt + 1 }));
-      await new Promise((done) => setTimeout(done, 500 * attempt));
+      await new Promise((done) => setTimeout(done, err.waitMs || 500 * attempt));
     } finally {
       clearTimeout(timer);
     }
@@ -488,10 +645,19 @@ function applyData(data) {
   render();
 }
 
+/* Номер запроса расписания. Запоздавший ответ прежней группы (человек уже
+   выбрал другую) не должен ни лечь на экран, ни попасть в кэш. */
+let scheduleTicket = 0;
+const cancelSchedule = () => { scheduleTicket++; };
+
+/* Группу запроса называет сервер (выбор хранит он, ставится через
+   POST /api/group); group_id в адресе выбор не меняет. */
 async function loadSchedule(groupId, etag = "") {
+  const ticket = ++scheduleTicket;
   const query = groupId ? `?group_id=${groupId}` : "";
   const data = await api(`/api/schedule${query}`,
     etag ? { headers: { "If-None-Match": etag } } : {});
+  if (ticket !== scheduleTicket) return;
 
   if (data === NOT_MODIFIED) {
     // На экране уже то же самое — только продлеваем срок доверия кэшу.
@@ -526,11 +692,21 @@ function applyTeacher(data) {
    у сервера условным запросом. Пока ответ шёл, человек мог выбрать другого
    преподавателя или вернуться к группе — тогда ответ уже не нужен. */
 async function loadTeacher(name) {
-  const cached = readTeacherCache(name);
+  let cached = readTeacherCache(name);
   if (cached) {
-    applyTeacher(cached.data);
-    render();
-    if (Date.now() - cached.checkedAt < CACHE_TRUST_MS) {
+    try {
+      applyTeacher(cached.data);
+      render();
+    } catch (err) {
+      // Кэш прошёл проверку формы, но отрисовку всё равно уронил — выбрасываем
+      // его и идём к серверу, как будто кэша не было.
+      console.error("кэш преподавателя не подошёл:", err);
+      dropTeacherCache(name);
+      cached = null;
+      state.tdata = null;
+      render();
+    }
+    if (cached && trusted(cached)) {
       writeTeacherCache(name, cached);  // только отметка «открывали сейчас»
       return;
     }
@@ -549,10 +725,31 @@ async function loadTeacher(name) {
     applyTeacher(data);
     render();
   } catch (err) {
+    if (err.status === 404) {
+      // Преподавателя больше нет ни в одном файле (перезалив, другое
+      // написание фамилии). Кэш его — уже неправда, даже если он на экране:
+      // убираем и возвращаемся к своей группе, сказав почему.
+      dropTeacherCache(name);
+      if (state.teacher !== name) return;
+      resetTeacher();
+      render();
+      showToast(`${name} — в расписаниях не найден, показываем группу`);
+      return;
+    }
     if (state.teacher !== name || state.tdata) return;
     state.terror = explainFailure(err);
     render();
   }
+}
+
+/* Возврат к своей группе — общая часть кнопки в шапке, «Назад» и случаев,
+   когда режим сбрасывает само приложение. */
+function resetTeacher() {
+  state.teacher = "";
+  state.tdata = null;
+  state.terror = "";
+  writeTeacher("");
+  pushPrefs("teacher");
 }
 
 function pickTeacher(name) {
@@ -561,20 +758,18 @@ function pickTeacher(name) {
   state.tdata = null;
   state.terror = "";
   writeTeacher(name);
-  pushPrefs();
+  pushPrefs("teacher");
   if (state.tab === "settings") state.tab = "list";
   render();
+  toTop();
   loadTeacher(name);
 }
 
 function clearTeacher() {
   haptic();
-  state.teacher = "";
-  state.tdata = null;
-  state.terror = "";
-  writeTeacher("");
-  pushPrefs();
+  resetTeacher();
   render();
+  toTop();
 }
 
 /* Справочник для шторки выбора: все преподаватели и те, кто ведёт у
@@ -591,12 +786,14 @@ function cachedDirectory() {
 async function loadTeachers() {
   const group = directoryGroup();
   const cached = readDirectory(group);
-  if (cached && Date.now() - cached.checkedAt < CACHE_TRUST_MS) {
+  if (cached && trusted(cached)) {
     state.teachers = cached.data;
     return false;
   }
   const data = await api(`/api/teachers${group ? `?group_id=${group}` : ""}`,
-    cached ? { headers: { "If-None-Match": cached.etag } } : {});
+    Object.assign({ timeout: TEACHERS_TIMEOUT_MS },
+      cached ? { headers: { "If-None-Match": cached.etag } } : {}));
+  if (group !== directoryGroup()) return false;  // группу успели сменить
   if (data === NOT_MODIFIED) {
     writeDirectory(Object.assign(cached, { checkedAt: Date.now() }));
     state.teachers = cached.data;
@@ -636,11 +833,7 @@ function fitTitle() {
 }
 
 /* «18 пар · 20 групп» под именем преподавателя. */
-function groupsWord(n) {
-  const form = n % 10 === 1 && n % 100 !== 11 ? "группа"
-    : n % 10 >= 2 && n % 10 <= 4 && !(n % 100 >= 12 && n % 100 <= 14) ? "группы" : "групп";
-  return `${n} ${form}`;
-}
+const groupsWord = (n) => `${n} ${plural(n, "группа", "группы", "групп")}`;
 
 function renderTopbar() {
   const bar = $("topbar");
@@ -721,7 +914,7 @@ function renderTopbar() {
     const seg = el("div", "seg");
     [["both", "Обе недели"], ["1", "1-я"], ["2", "2-я"]].forEach(([key, label]) => {
       const btn = el("button", state.filter === key ? "on" : null, label);
-      btn.onclick = () => { haptic(); state.filter = key; render(); };
+      btn.onclick = () => { haptic(); state.filter = key; render(); toTop(); };
       seg.append(btn);
     });
     bar.append(seg);
@@ -729,7 +922,9 @@ function renderTopbar() {
     const busy = el("div", "busy-row");
     busy.append(el("span", "label", "Занято дней:"),
       el("span", "value", `${data.busy.days} / ${data.busy.study_days}`),
-      el("span", "year", String(new Date(data.semester.start).getFullYear())));
+      // год прямо из строки «ГГГГ-ММ-ДД»: new Date() разобрал бы её как
+      // полночь UTC, и западнее Гринвича 1 января стало бы прошлым годом
+      el("span", "year", String(data.semester.start).slice(0, 4)));
     bar.append(busy);
   }
 
@@ -822,6 +1017,38 @@ function showToast(text) {
   const box = el("div", "toast", text);
   document.body.append(box);
   setTimeout(() => box.remove(), 3500);
+}
+
+/* Выполнить fn, когда закончится тап, который сейчас идёт.
+
+   Нужен там, где перерисовка случается посреди тапа: blur поля приходит на
+   mousedown, и если в этот момент пересоздать узлы, click достаётся уже
+   никому. Ждём сам click (он всплывает до document после обработчика
+   кнопки) или, если клика не будет — клавиатуру убрали кнопкой «Готово»,
+   палец увели в сторону, — короткий таймер после отпускания. */
+let pointerHeld = false;
+document.addEventListener("pointerdown", () => { pointerHeld = true; }, true);
+document.addEventListener("pointerup", () => { pointerHeld = false; }, true);
+document.addEventListener("pointercancel", () => { pointerHeld = false; }, true);
+
+function afterTap(fn) {
+  let done = false;
+  const run = () => {
+    if (done) return;
+    done = true;
+    document.removeEventListener("click", run);
+    document.removeEventListener("pointerup", arm);
+    document.removeEventListener("pointercancel", arm);
+    fn();
+  };
+  const arm = () => setTimeout(run, 300);
+  document.addEventListener("click", run);
+  if (pointerHeld) {
+    document.addEventListener("pointerup", arm);
+    document.addEventListener("pointercancel", arm);
+  } else {
+    arm();
+  }
 }
 
 function lessonNode(lesson) {
@@ -1023,14 +1250,24 @@ function openSheet(build) {
   syncBackButton();
 }
 
-/* Кнопка «Назад» Telegram: закрывает шторку, а без шторки в режиме
-   преподавателя — возвращает к своей группе. Обработчик один — в boot(). */
+/* Кнопка «Назад» Telegram закрывает верхний слой: сначала напоминание,
+   потом шторку, а без шторки в режиме преподавателя — возвращает к своей
+   группе. Обработчик один — в boot(). */
 function syncBackButton() {
-  if (state.sheet || teacherMode()) tg?.BackButton?.show?.();
+  if (state.layer || state.sheet || teacherMode()) tg?.BackButton?.show?.();
   else tg?.BackButton?.hide?.();
 }
 
+function goBack() {
+  if (state.layer) state.layer();
+  else if (state.sheet) closeSheet();
+  else if (teacherMode()) clearTeacher();
+  else tg?.close?.();
+}
+
 function closeSheet() {
+  // Слой напоминания живёт поверх шторки — без неё он висел бы без владельца.
+  if (state.layer) state.layer();
   // Поле заметки исчезает вместе со шторкой, и blur в этот момент приходит не
   // во всех браузерах — забираем текст сами, пока элемент ещё на месте.
   const input = document.querySelector(".note-input");
@@ -1051,14 +1288,16 @@ function closeSheet() {
 
    Заметка сохраняется, когда человек уходит из поля: на каждый набранный
    символ ходить на сервер незачем. Шторка закрывается — правка тоже
-   сохраняется (см. closeSheet). */
+   сохраняется (см. closeSheet).
+
+   Выбранная дата своя у каждой шторки: открыли другую пару — снова её
+   ближайшая дата, а не та, что выбирали у прошлой. */
 function datesAndNote(lesson) {
   const box = el("div", "dates-note");
   const dates = lesson.dates;
-  const today = state.data?.semester?.today || "";
-  if (!dates.includes(state.sheetDate)) {
-    state.sheetDate = dates.find((iso) => iso >= today) || dates[dates.length - 1];
-  }
+  // «сегодня» по часам устройства: в кэше может лежать вчерашнее
+  const today = localIso();
+  let picked = dates.find((day) => day >= today) || dates[dates.length - 1];
   let editing = false;
 
   const cap = el("div", "sheet-cap");
@@ -1069,12 +1308,15 @@ function datesAndNote(lesson) {
   const paintChips = () => {
     chips.replaceChildren();
     dates.forEach((iso) => {
-      const on = iso === state.sheetDate;
+      const on = iso === picked;
       const chip = el("button", `chip pick${on ? " on" : ""}`, shortDate(iso));
-      if (noteFor(lesson.id, iso)) chip.append(el("span", "chip-dot"));
+      // точка и у даты с одним напоминанием: оно тоже записано
+      if (noteFor(lesson.id, iso) || remindFor(lesson.id, iso)) {
+        chip.append(el("span", "chip-dot"));
+      }
       chip.onclick = () => {
         haptic();
-        state.sheetDate = iso;
+        picked = iso;
         editing = false;
         paintChips();
         paintEditor();
@@ -1085,7 +1327,7 @@ function datesAndNote(lesson) {
 
   const paintEditor = () => {
     editor.replaceChildren();
-    const iso = state.sheetDate;
+    const iso = picked;
     const text = noteFor(lesson.id, iso);
 
     if (!text && !editing && !remindFor(lesson.id, iso)) {
@@ -1131,11 +1373,17 @@ function datesAndNote(lesson) {
       // сервер узнаёт о правке отсюда и из closeSheet — по этим данным
       input.dataset.lesson = lesson.id;
       input.dataset.date = iso;
+      // Сохраняем сразу, а перерисовываем после тапа, которым ушли из поля:
+      // blur приходит посреди этого тапа, и пересозданные чипы и кнопка
+      // «Напоминание» исчезали из-под пальца — тап терялся.
       input.onblur = () => {
         editing = false;
         saveNote(lesson.id, iso, input.value);
-        paintChips();
-        paintEditor();
+        afterTap(() => {
+          if (editing || !editor.isConnected) return;  // тап сам открыл поле заново
+          paintChips();
+          paintEditor();
+        });
       };
       editor.append(input);
       setTimeout(() => input.focus(), 60);
@@ -1181,14 +1429,60 @@ const daysBetween = (fromIso, toIso) =>
 function shiftWord(days) {
   if (days < 0) return "после пары";
   if (days === 0) return "в день пары";
-  if (days === 1) return "за 1 день";
-  return `за ${days} ${days < 5 ? "дня" : "дней"}`;
+  return `за ${days} ${plural(days, "день", "дня", "дней")}`;
+}
+
+/* Время напоминания — московское: так его читает и показывает бот (TZ в
+   образе), и так живёт университет. Часы устройства тут не годятся: у
+   человека в другом поясе «через полчаса» на телефоне оказывалось прошлым
+   для бота, и он отказывал. Без поддержки поясов в Intl — часы устройства. */
+const MSK_PARTS = (() => {
+  try {
+    return new Intl.DateTimeFormat("en-CA", {
+      timeZone: "Europe/Moscow", year: "numeric", month: "2-digit", day: "2-digit",
+      hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+    });
+  } catch (err) {
+    return null;
+  }
+})();
+
+/* «Сейчас» по Москве -> { day: "2026-10-04", hour: 14, minute: 5 }. */
+function mskNow() {
+  const at = new Date();
+  if (MSK_PARTS) {
+    const p = {};
+    for (const part of MSK_PARTS.formatToParts(at)) p[part.type] = part.value;
+    return { day: `${p.year}-${p.month}-${p.day}`, hour: Number(p.hour), minute: Number(p.minute) };
+  }
+  return { day: localIso(), hour: at.getHours(), minute: at.getMinutes() };
+}
+
+/* «Сейчас» в том же виде, что и время напоминания: «2026-10-04T14:05».
+   Сравнивается строкой — формат одинаковый. */
+const nowStamp = () => {
+  const now = mskNow();
+  return `${now.day}T${String(now.hour).padStart(2, "0")}:`
+    + String(now.minute).padStart(2, "0");
+};
+
+/* Время по умолчанию для нового напоминания: накануне пары в 09:00. Если
+   оно уже прошло — ближайший целый час сегодня, а после 23:00 — завтра в
+   09:00. Прошедшее время не предлагаем: напоминание ушло бы сразу же. */
+function defaultRemind(isoDate) {
+  const eve = dayShift(isoDate, 1) + "T09:00";
+  if (eve > nowStamp()) return eve;
+  const now = mskNow();
+  const hour = now.hour + 1;
+  if (hour <= 23) return `${now.day}T${String(hour).padStart(2, "0")}:00`;
+  return dayShift(now.day, -1) + "T09:00";
 }
 
 function openRemindSheet(lesson, isoDate, done) {
-  const current = remindFor(lesson.id, isoDate);
-  let day = current ? current.split("T")[0] : dayShift(isoDate, 1);
-  let time = current ? current.slice(11, 16) : "09:00";
+  const saved = remindFor(lesson.id, isoDate);
+  const start = saved || defaultRemind(isoDate);
+  let day = start.split("T")[0];
+  let time = start.slice(11, 16);
   let pane = null;                        // раскрытая панель: date | time
   let month = day.slice(0, 7);            // месяц календаря
 
@@ -1198,12 +1492,21 @@ function openRemindSheet(lesson, isoDate, done) {
   const sheet = el("div", "sheet rem-sheet");
   root.append(scrim, sheet);
 
-  const finish = (at) => {
+  const close = () => {
     root.remove();
+    state.layer = null;
+    syncBackButton();
+  };
+  const finish = (at) => {
+    close();
     saveRemind(lesson.id, isoDate, at);
     done();
   };
-  scrim.onclick = () => finish(day + "T" + time);
+  // Тап мимо листа и «Назад» — отмена: сохраняется только кнопкой «Готово».
+  // Иначе случайный тап по фону ставил напоминание на время по умолчанию.
+  scrim.onclick = close;
+  state.layer = close;
+  syncBackButton();
 
   /* Месяц целиком: по нему выбирают день, не попавший в пресеты. */
   function calendarPane() {
@@ -1247,7 +1550,7 @@ function openRemindSheet(lesson, isoDate, done) {
     const toToday = el("button", "accent", "Сегодня");
     toToday.onclick = () => {
       haptic();
-      day = state.data?.semester?.today || day;
+      day = mskNow().day;
       month = day.slice(0, 7);
       draw();
     };
@@ -1263,10 +1566,10 @@ function openRemindSheet(lesson, isoDate, done) {
     const hh = Number(time.slice(0, 2));
     const mm = Number(time.slice(3, 5));
 
-    const wheel = (values, current, onPick) => {
+    const wheel = (values, chosen, onPick) => {
       const frame = el("div", "wheel");
       const strip = el("div", "wheel-strip");
-      const at = values.indexOf(current);
+      const at = values.indexOf(chosen);
       strip.style.transform = `translateY(${54 - at * 36}px)`;
       values.forEach((value, index) => {
         const dist = Math.abs(index - at);
@@ -1305,9 +1608,12 @@ function openRemindSheet(lesson, isoDate, done) {
     sheet.append(head);
 
     const presets = el("div", "rem-presets");
+    const now = nowStamp();
     REM_PRESETS.forEach((preset) => {
       const on = day === dayShift(isoDate, preset[0]);
-      const btn = el("button", `rem-preset${on ? " on" : ""}`, preset[1]);
+      // пресет, который с выбранным временем уже в прошлом, приглушён
+      const gone = `${dayShift(isoDate, preset[0])}T${time}` <= now;
+      const btn = el("button", `rem-preset${on ? " on" : ""}${gone ? " past" : ""}`, preset[1]);
       btn.onclick = () => {
         haptic();
         day = dayShift(isoDate, preset[0]);
@@ -1334,16 +1640,20 @@ function openRemindSheet(lesson, isoDate, done) {
     if (pane === "time") card.append(timePane());
     sheet.append(card);
 
-    const sum = el("div", "rem-sum");
-    sum.append(el("span", "dot"), el("span", null,
-      `Напомним ${shortDate(day)} в ${time} · ${shiftWord(daysBetween(day, isoDate))}`));
+    const past = `${day}T${time}` <= now;
+    const sum = el("div", `rem-sum${past ? " past" : ""}`);
+    sum.append(el("span", "dot"), el("span", null, past
+      ? `${shortDate(day)} в ${time} уже прошло — выберите время позже`
+      : `Напомним ${shortDate(day)} в ${time} · ${shiftWord(daysBetween(day, isoDate))}`));
     sheet.append(sum);
 
+    // В прошлое напоминание не ставим: бот отправил бы его сразу же.
     const ok = el("button", "close-btn", "Готово");
+    ok.disabled = past;
     ok.onclick = () => { haptic(); finish(day + "T" + time); };
     sheet.append(ok);
 
-    if (current) {
+    if (saved) {
       const drop = el("button", "rem-delete", "Удалить напоминание");
       drop.onclick = () => { haptic(); finish(""); };
       sheet.append(drop);
@@ -1461,7 +1771,7 @@ function openDaySheet(isoDate, ids) {
    в строке «Группа» появляются группы именно из этого файла. */
 
 async function loadSettings() {
-  state.settings = await api("/api/settings");
+  state.settings = await api("/api/settings", { timeout: SETTINGS_TIMEOUT_MS });
   const picked = state.settings.selected;
   state.level = state.level || picked.level || state.settings.levels[0]?.key || "";
   state.faculty = state.faculty || picked.faculty || "";
@@ -1482,7 +1792,7 @@ function statusLine(file) {
   if (file.status === "error") return `не загрузилось: ${file.message}`;
   if (file.status === "ok") {
     const when = file.updated ? `, обновлено ${file.updated}` : "";
-    return `${file.groups} групп, ${file.lessons} пар${when}`;
+    return `${groupsWord(file.groups)}, ${pluralPairs(file.lessons).toLowerCase()}${when}`;
   }
   return "ещё не загружено";
 }
@@ -1520,7 +1830,7 @@ function viewCard() {
       if (state.real !== value) {
         state.real = value;
         writeReal(value);
-        pushPrefs();
+        pushPrefs("real");
       }
       render();
     };
@@ -1581,6 +1891,12 @@ function renderSettings() {
     view.replaceChildren(loadingBox("Читаем каталог сайта…"));
     return;
   }
+  // Идёт выбор файла или группы — экран держит загрузку, даже если его
+  // перерисовал кто-то посторонний (пришли заметки, настройки от бота).
+  if (state.busy) {
+    view.replaceChildren(loadingBox(state.busy));
+    return;
+  }
 
   const levelCard = el("div", "set-card");
   levelCard.append(el("div", "set-cap", "УРОВЕНЬ ОБРАЗОВАНИЯ"));
@@ -1600,7 +1916,12 @@ function renderSettings() {
 
   const faculty = currentFaculty();
   const file = currentFile();
-  const selectedGroup = settings.groups.find((g) => g.id === settings.selected.group_id);
+  const selected = settings.selected;
+  const selectedGroup = settings.groups.find((g) => g.id === selected.group_id);
+  // Открыли другой курс, а группу в нём ещё не выбрали: у бота по-прежнему
+  // выбрана прежняя группа, и на главной — её расписание. Так и пишем,
+  // а не «не выбрано».
+  const elsewhere = !selectedGroup && selected.group_id ? selected.group_name : "";
 
   const rows = el("div", "set-card set-rows");
   // Подписи есть только у курса: там видно, загружен ли файл и когда обновлялся.
@@ -1609,7 +1930,8 @@ function renderSettings() {
     () => openPicker("faculty")));
   rows.append(settingsRow("Курс", file ? file.title : "", statusLine(file),
     () => openPicker("course")));
-  rows.append(settingsRow("Группа", selectedGroup ? selectedGroup.name : "", "",
+  rows.append(settingsRow("Группа", selectedGroup ? selectedGroup.name : elsewhere,
+    elsewhere ? "из другого курса — выберите группу этого, чтобы сменить" : "",
     () => openPicker("group")));
   wrap.append(rows);
 
@@ -1640,7 +1962,8 @@ function optionNode(label, sub, selected, onClick) {
 
 function openPicker(kind) {
   const settings = state.settings;
-  if (!settings) return;
+  // пока выбор файла или группы в пути, второй не начинаем
+  if (!settings || state.busy) return;
 
   const build = (sheet) => {
     let title = "";
@@ -1724,9 +2047,13 @@ function openTeacherPicker() {
         if (teacher.name !== state.teacher) pickTeacher(teacher.name);
       });
 
-    const paint = () => {
+    const paintList = () => {
       list.replaceChildren();
       const box = state.teachers;
+      if (!box) {
+        list.append(loadingBox("Читаем список преподавателей…"));
+        return;
+      }
       const query = fold(input.value.trim());
 
       if (!query) {
@@ -1758,14 +2085,26 @@ function openTeacherPicker() {
       }
     };
 
-    input.oninput = () => { if (state.teachers) paint(); };
+    input.oninput = () => { if (state.teachers) paintList(); };
     // Из кэша — сразу; сверка с сервером идёт следом и перерисовывает
     // список, только если справочник правда поменялся.
-    const shown = !!cachedDirectory();
-    if (shown) paint();
-    else list.append(loadingBox("Читаем список преподавателей…"));
+    let shown = !!cachedDirectory();
+    if (shown) {
+      try {
+        paintList();
+      } catch (err) {
+        // кэш справочника уронил отрисовку — выбрасываем и ждём сервер
+        console.error("кэш справочника не подошёл:", err);
+        dropDirectory();
+        state.teachers = null;
+        shown = false;
+        paintList();
+      }
+    } else {
+      paintList();
+    }
     loadTeachers()
-      .then((changed) => { if (list.isConnected && (changed || !shown)) paint(); })
+      .then((changed) => { if (list.isConnected && (changed || !shown)) paintList(); })
       .catch((err) => {
         // без сети при списке из кэша молчим: он на экране, и им можно пользоваться
         if (!list.isConnected || shown) return;
@@ -1775,64 +2114,91 @@ function openTeacherPicker() {
   });
 }
 
+/* Выбор курса. Сам выбор общий, у бота меняется только то, что файл
+   теперь нужно держать загруженным; группа человека остаётся прежней, пока
+   он не выберет новую (см. elsewhere в renderSettings). */
 async function pickFile(file) {
-  state.busy = true;
-  $("view").replaceChildren(loadingBox("Открываем файл расписания…"));
+  if (state.busy) return;
+  state.busy = "Открываем файл расписания…";
+  render();
   try {
+    // Без повторов и с долгим таймаутом: незагруженный файл бот качает с
+    // сайта прямо в этом запросе, и повтор начал бы скачивание заново.
     const resp = await api("/api/source", {
       method: "POST",
       body: JSON.stringify({ url: file.url }),
+      timeout: SOURCE_TIMEOUT_MS,
     });
     // settings перечитываем целиком: у источника изменились статус и счётчики
     await loadSettings();
     state.settings.selected.url = resp.source.url;
     state.settings.groups = resp.groups;
-    if (resp.source.status === "error") {
-      state.settings.selected.group_id = null;
-    }
   } catch (err) {
-    showError(explainFailure(err));
-    state.busy = false;
+    state.busy = "";
+    if (state.tab === "settings") showError(explainFailure(err), () => pickFile(file));
+    else showToast("Файл не открылся: " + explainFailure(err));
     return;
   }
-  state.busy = false;
+  state.busy = "";
   render();
-  if (state.settings.groups.length) openPicker("group");
+  // Шторку групп открываем, только если человек всё ещё в настройках и
+  // поверх ничего нет: пока качался файл, он мог уйти на другой экран.
+  if (state.settings.groups.length && state.tab === "settings" && !state.sheet) {
+    openPicker("group");
+  }
 }
 
 async function pickGroup(group) {
-  state.busy = true;
-  $("view").replaceChildren(loadingBox("Загружаем расписание…"));
+  if (state.busy) return;
+  state.busy = "Сохраняем выбор группы…";
+  // ответы, запрошенные до смены группы, на экран уже не нужны
+  cancelSchedule();
+  render();
   try {
     await api("/api/group", {
       method: "POST",
       body: JSON.stringify({ group_id: group.id }),
+      retry: true,  // выбор — абсолютное значение, повтор безвреден
     });
-    state.settings.selected.group_id = group.id;
-    // Группа выбрана — в настройках больше делать нечего, показываем расписание.
-    state.tab = "list";
-    // Кэш чистим до запроса: если он не дойдёт, на следующем запуске из
-    // кэша поднялось бы расписание прежней группы.
-    dropCache();
-    state.notes = {};
-    writeNotes(state.notes);
-    // «ведут у группы» в шторке преподавателя было про прежнюю группу
-    state.teachers = null;
-    // Группу выбирают, чтобы увидеть её расписание, — режим преподавателя
-    // тут только мешал бы.
-    if (state.teacher) {
-      state.teacher = "";
-      state.tdata = null;
-      writeTeacher("");
-      pushPrefs();
-    }
+  } catch (err) {
+    state.busy = "";
+    if (state.tab === "settings") showError(explainFailure(err), () => pickGroup(group));
+    else showToast("Группа не сохранилась: " + explainFailure(err));
+    return;
+  }
+  state.busy = "";
+  state.settings.selected.group_id = group.id;
+  state.settings.selected.group_name = group.name;
+  // Группа выбрана — в настройках больше делать нечего, показываем расписание.
+  state.tab = "list";
+  // Прежняя группа больше не текущая: её расписание на экране выдавало бы
+  // себя за новое, если загрузка не удастся. Кэш чистим до запроса: если он
+  // не дойдёт, на следующем запуске из кэша поднялась бы прежняя группа.
+  state.data = null;
+  state.lessons = new Map();
+  dropCache();
+  state.notes = {};
+  notesTicket++;  // заметки прежней группы, если ещё в пути, уже не нужны
+  writeNotes(state.notes);
+  // «ведут у группы» в шторке преподавателя было про прежнюю группу
+  state.teachers = null;
+  // Группу выбирают, чтобы увидеть её расписание, — режим преподавателя
+  // тут только мешал бы.
+  if (state.teacher) resetTeacher();
+  // Загрузку и ошибку с «Повторить» рисует render() по pending и failure.
+  state.failure = "";
+  state.pending = true;
+  render();
+  toTop();
+  try {
     await loadSchedule(group.id);
     refreshNotes(group.id);
   } catch (err) {
-    showError(explainFailure(err));
+    state.failure = explainFailure(err);
   } finally {
-    state.busy = false;
+    state.pending = false;
   }
+  if (!state.data) render();
 }
 
 /* ── каркас ──────────────────────────────────────────────────────── */
@@ -1865,13 +2231,24 @@ function renderTabs() {
 function openTab(key) {
   state.tab = key;
   render();
+  toTop();
   // Каталог сайта читается при первом заходе в настройки, а не на старте:
   // тому, у кого группа уже выбрана, эти запросы ни к чему.
   if (key === "settings" && !state.settings) {
     loadSettings()
-      .then(render)
-      .catch((err) => showError(explainFailure(err), () => openTab("settings")));
+      .then(() => render())
+      .catch((err) => {
+        // человек уже ушёл с настроек — ошибку поверх чужого экрана не рисуем
+        if (state.tab === "settings") showError(explainFailure(err), () => openTab("settings"));
+      });
   }
+}
+
+/* Список наверх — только после явного перехода: вкладка, группа, неделя,
+   режим. Фоновые перерисовки (пришли заметки, настройки от бота, свежее
+   расписание) оставляют его там, где его листали. */
+function toTop() {
+  if (!state.sheet) window.scrollTo({ top: 0 });
 }
 
 function render() {
@@ -1899,7 +2276,7 @@ function render() {
     if (state.tab === "list") renderList();
     else renderCalendar();
   } else if (!data && state.failure) {
-    showError(state.failure, loadInitial);
+    showError(state.failure, loadGroup);
   } else if (!data && state.pending) {
     $("view").replaceChildren(loadingBox("Загружаем расписание…"));
   } else if (!data || data.empty) {
@@ -1918,9 +2295,7 @@ function render() {
 
   syncTopbarHeight();
   syncBackButton();
-  // при открытой шторке список остаётся там, где его листали: правка заметки
-  // перерисовывает экран под шторкой, и прыжок наверх был бы заметен
-  if (!state.sheet) window.scrollTo({ top: 0 });
+  // наверх render() не прокручивает — это делает toTop() при переходах
 }
 
 function loadingBox(text) {
@@ -1943,11 +2318,15 @@ function showError(message, retry) {
 function iso(y, m, d) {
   return `${y}-${String(m).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
 }
-function pluralPairs(n) {
-  const form = n % 10 === 1 && n % 100 !== 11 ? "ПАРА"
-    : n % 10 >= 2 && n % 10 <= 4 && !(n % 100 >= 12 && n % 100 <= 14) ? "ПАРЫ" : "ПАР";
-  return `${n} ${form}`;
+/* Форма слова при числе: 1 пара, 2 пары, 5 пар, 21 пара, 112 пар. */
+function plural(n, one, few, many) {
+  const tens = n % 100;
+  if (tens >= 11 && tens <= 14) return many;
+  if (n % 10 === 1) return one;
+  if (n % 10 >= 2 && n % 10 <= 4) return few;
+  return many;
 }
+const pluralPairs = (n) => `${n} ${plural(n, "ПАРА", "ПАРЫ", "ПАР")}`;
 function syncTopbarHeight() {
   const bar = document.getElementById("topbar");
   document.documentElement.style.setProperty("--topbar-h", `${bar.offsetHeight}px`);
@@ -1984,15 +2363,47 @@ async function boot() {
     tg.expand();
     tg.setHeaderColor?.("#f6f4f0");
     tg.setBackgroundColor?.("#f6f4f0");
-    tg.BackButton?.onClick?.(() => {
-      if (state.sheet) closeSheet();
-      else if (teacherMode()) clearTeacher();
-      else tg.close();
-    });
+    tg.BackButton?.onClick?.(goBack);
     tg.onEvent?.("viewportChanged", syncViewportHeight);
+    // Возврат в свёрнутое приложение: Telegram шлёт activated (Bot API 8.0),
+    // браузер — visibilitychange. Оба ведут в одну проверку с порогом.
+    tg.onEvent?.("activated", resumed);
     syncViewportHeight();
   }
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") resumed();
+  });
   await loadInitial();
+}
+
+/* Приложение, открытое в фоне сутки, показывало вчерашнее «сегодня» и не
+   знало о перезаливе файла. При возврате, если с прошлой сверки прошло
+   заметное время или сменились сутки, сверяем расписание и заметки — тихо,
+   как при запуске из кэша. */
+let resumedAt = Date.now();
+
+function resumed() {
+  const now = Date.now();
+  if (now - resumedAt < CACHE_TRUST_MS && localIso(resumedAt) === localIso(now)) return;
+  resumedAt = now;
+  revalidate();
+}
+
+function revalidate() {
+  if (state.pending || state.busy) return;
+  if (!state.data) {
+    // На экране ошибка первой загрузки — пробуем ещё раз сами.
+    if (state.failure) loadGroup();
+    return;
+  }
+  const cached = readCache();
+  loadSchedule("", cached?.etag || "")
+    .catch((err) => {
+      console.warn("расписание не сверилось:", err);
+      warnIfExpired(err);
+    });
+  refreshNotes();
+  if (state.teacher) loadTeacher(state.teacher);
 }
 
 /* Пока идут повторные попытки, пишем об этом прямо в окно загрузки. */
@@ -2006,14 +2417,18 @@ document.addEventListener("api-retry", (event) => {
 
 /* Заметки тянем всегда, даже когда расписание взято из кэша: их правят чаще
    расписания, в том числе с другого устройства, а весят они считанные байты.
-   Молча — без сети на экране остаются заметки из прошлого запуска. */
+   Без сети на экране остаются заметки из прошлого запуска — это не ошибка,
+   её только пишем в консоль. А вот падение самой отрисовки глотать нельзя. */
 function refreshNotes(groupId = "") {
-  loadNotes(groupId).then(render).catch(() => {});
+  loadNotes(groupId)
+    .then((fresh) => { if (fresh) render(); },
+      (err) => console.warn("заметки не обновились:", err))
+    .catch((err) => console.error("отрисовка после заметок упала:", err));
 }
 
 async function loadInitial() {
+  dropLegacyKeys();
   state.notes = readNotes();
-  state.failure = "";
   // Открытый в прошлый раз преподаватель поднимается параллельно с группой:
   // группа нужна и ему — по её парам видно, к чему можно писать заметки.
   state.teacher = readTeacher();
@@ -2024,17 +2439,39 @@ async function loadInitial() {
     render();
     loadTeacher(state.teacher);
   }
-  const cached = readCache();
+  await loadGroup();
+}
+
+/* Расписание своей группы: из кэша сразу, у сервера — условным запросом.
+   Она же — «Повторить» на экране ошибки первой загрузки. */
+async function loadGroup() {
+  state.failure = "";
+  let cached = readCache();
   if (cached) {
-    applyData(cached.data);
+    try {
+      applyData(cached.data);
+    } catch (err) {
+      // Кэш прошёл проверку формы, но отрисовку всё равно уронил. Без этого
+      // boot() умирал бы здесь, до запроса к серверу, — вечный спиннер.
+      console.error("кэш расписания не подошёл:", err);
+      dropCache();
+      cached = null;
+      state.data = null;
+      state.lessons = new Map();
+    }
+  }
+  if (cached) {
     refreshNotes();
-    if (Date.now() - cached.checkedAt < CACHE_TRUST_MS) return;
+    if (trusted(cached)) return;
     try {
       // Без group_id: группу называет сервер. Если её сменили с другого
       // устройства, метка не совпадёт и придёт уже новое расписание.
       await loadSchedule("", cached.etag);
     } catch (err) {
-      /* связи нет — на экране расписание из кэша, заменить его нечем */
+      // Связи нет — на экране расписание из кэша, заменить его нечем. Но
+      // устаревшую сессию молча не прячем: иначе человек узнает о ней только
+      // при первой правке заметки.
+      warnIfExpired(err);
     }
     return;
   }
@@ -2066,14 +2503,34 @@ function explainFailure(err) {
   if (!tg?.initData) {
     return "Приложение открыто вне Telegram. Откройте его кнопкой «Расписание» в боте.";
   }
-  if (String(err.message).includes("не ответил вовремя")) {
+  if (err?.status === 401 && err.reason === "expired") {
+    // Подпись Telegram живёт ограниченное время, а окно приложения могли
+    // держать открытым сутки. Повтор не поможет: новую подпись Telegram
+    // выдаёт только при новом открытии.
+    return "Сессия устарела. Закройте приложение и откройте его заново "
+      + "кнопкой «Расписание» в чате с ботом.";
+  }
+  if (err?.timeout) {
     // Адрес быстрого туннеля меняется при каждом переподключении, и уже
     // открытое окно остаётся на прошлом поддомене: оттуда запросы никуда
     // не приходят. Кнопка в боте к этому времени уже ведёт на новый адрес.
     return "Сервер не отвечает. Скорее всего сменился адрес приложения — "
       + "закройте окно и откройте расписание заново кнопкой в боте.";
   }
-  return String(err.message || err);
+  return String(err?.message || err);
 }
 
-boot();
+/* Фоновая сверка глотает ошибки сети — на экране остаётся кэш. Устаревшую
+   сессию так прятать нельзя: дальше не сохранится ни одна правка. */
+function warnIfExpired(err) {
+  if (err?.status === 401 && err.reason === "expired") showToast(explainFailure(err));
+}
+
+/* Последний рубеж: что-то упало мимо всех обработчиков — показываем
+   ошибку с повтором вместо вечного «Загружаем…». Отметка для страховки в
+   index.html: скрипт разобрался и дошёл до запуска, дальше ошибки — наши. */
+window.__vstuBooted = true;
+boot().catch((err) => {
+  console.error("запуск не удался:", err);
+  showError(explainFailure(err), () => location.reload());
+});

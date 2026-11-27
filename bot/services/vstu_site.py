@@ -70,6 +70,9 @@ FETCH_TIMEOUT = aiohttp.ClientTimeout(total=30)
 # Каталог меняется редко (файл перевыкладывают, ссылки остаются), поэтому
 # держим разобранный список в памяти и не ходим на сайт на каждый экран.
 CACHE_TTL_SECONDS = 30 * 60
+# Каталог, в котором не открылась хотя бы одна страница, живёт недолго: через
+# пару минут сайт мог уже ответить, а полчаса ждать дополнения незачем.
+PARTIAL_TTL_SECONDS = 2 * 60
 
 
 @dataclass(frozen=True)
@@ -91,6 +94,13 @@ class Catalog:
     files: list[SiteFile] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     fetched_at: float = 0.0
+    # разделы, страницы которых не открылись или оказались без ссылок
+    failed_deps: set[str] = field(default_factory=set)
+
+    @property
+    def ttl(self) -> float:
+        """Сколько секунд каталогу верят: неполному — недолго."""
+        return PARTIAL_TTL_SECONDS if self.failed_deps else CACHE_TTL_SECONDS
 
     def by_url(self, url: str) -> SiteFile | None:
         for item in self.files:
@@ -168,12 +178,31 @@ async def fetch_catalog() -> Catalog:
             if isinstance(result, BaseException):
                 log.warning("Страница %s не открылась: %s", dep.dep, result)
                 catalog.errors.append(f"{dep.title}: {result}")
+                catalog.failed_deps.add(dep.dep)
                 continue
             _, html = result
             found = parse_department_page(html, dep, PAGE_URL.format(dep=dep.dep))
             if not found:
                 catalog.errors.append(f"{dep.title}: на странице нет ссылок на расписания")
+                catalog.failed_deps.add(dep.dep)
             catalog.files.extend(found)
+    return catalog
+
+
+def _fill_from(catalog: Catalog, previous: Catalog) -> Catalog:
+    """Дополняет неполный каталог файлами упавших разделов из прошлого.
+
+    Не открылся один факультет из восьми — его файлы не пропали с сайта, а
+    без них в каталоге на полчаса исчезли бы ссылки целого факультета.
+    """
+    kept = [item for item in previous.files if item.dep in catalog.failed_deps]
+    if not kept:
+        return catalog
+    log.warning(
+        "Разделы не открылись (%s), взяты из прошлого каталога: %s файлов",
+        ", ".join(sorted(catalog.failed_deps)), len(kept),
+    )
+    catalog.files.extend(kept)
     return catalog
 
 
@@ -188,7 +217,7 @@ async def get_catalog(force: bool = False) -> Catalog:
         fresh = (
             _cache is not None
             and _cache.files
-            and time.time() - _cache.fetched_at < CACHE_TTL_SECONDS
+            and time.time() - _cache.fetched_at < _cache.ttl
         )
         if fresh and not force:
             return _cache  # type: ignore[return-value]
@@ -197,5 +226,7 @@ async def get_catalog(force: bool = False) -> Catalog:
             # Сайт недоступен — лучше показать прошлый список, чем пустой экран
             log.warning("Каталог не обновился, отдаём прошлый: %s", catalog.errors)
             return _cache
+        if catalog.failed_deps and _cache is not None:
+            catalog = _fill_from(catalog, _cache)
         _cache = catalog
         return catalog

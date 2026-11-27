@@ -67,6 +67,24 @@ def schedule_etag(group: Group, stamp: str, today: date) -> str:
     return '"' + hashlib.sha1(raw.encode()).hexdigest()[:16] + '"'
 
 
+_ETAG = re.compile(r'(?:W/)?"[^"]*"')
+
+
+def etag_matches(header: str | None, etag: str) -> bool:
+    """Подходит ли наша версия под заголовок If-None-Match.
+
+    В заголовке может быть список через запятую (`"a", "b"`), слабые метки
+    `W/"a"` (прокси и браузеры приписывают их при пересжатии) и `*`. Для
+    условного GET сравнение слабое: префикс W/ в счёт не идёт.
+    """
+    if not header:
+        return False
+    if header.strip() == "*":
+        return True
+    ours = etag.removeprefix("W/")
+    return any(tag.removeprefix("W/") == ours for tag in _ETAG.findall(header))
+
+
 LEVEL_TITLES = [
     (ProgramLevel.bachelor, "Бакалавриат"),
     (ProgramLevel.master, "Магистратура"),
@@ -80,13 +98,21 @@ def _updated_label(moment: datetime | None) -> str:
     return f"{local.day:02d}.{local.month:02d} в {local.hour:02d}:{local.minute:02d}"
 
 
+# Дольше причину ошибки на экране настроек не показать, а отдавать лишнее незачем.
+SOURCE_MESSAGE_MAX = 300
+
+
 def source_json(source: ScheduleSource) -> dict:
     """Строка каталога для экрана настроек — только то, что он показывает.
 
     Текст предупреждений разбора отдаётся лишь при ошибке: у 45 файлов он
     весил больше ста килобайт на каждое открытие настроек, а на экране из
-    него видна только причина, по которой файл не загрузился.
+    него видна только причина, по которой файл не загрузился. Причина тоже
+    режется по длине: сюда может попасть текст чужой ошибки целиком.
     """
+    message = (source.message or "") if source.status == "error" else ""
+    if len(message) > SOURCE_MESSAGE_MAX:
+        message = message[: SOURCE_MESSAGE_MAX - 1].rstrip() + "…"
     return {
         "url": source.url,
         "level": source.program_level.value,
@@ -95,11 +121,41 @@ def source_json(source: ScheduleSource) -> dict:
         "title": source.title,
         "enabled": source.enabled,
         "status": source.status,
-        "message": (source.message or "") if source.status == "error" else "",
+        "message": message,
         "groups": source.groups_count,
         "lessons": source.lessons_count,
         "updated": _updated_label(source.fetched_at),
     }
+
+
+def source_of_group(
+    sources: list[ScheduleSource], group: Group | None
+) -> ScheduleSource | None:
+    """Файл, к которому относится группа, — по уже прочитанному списку источников.
+
+    Обычно это `group.source_id`. Но перезалив файла отвязывает группы, которых
+    в нём больше нет (`source_id = NULL`), а выбор у людей остаётся. Тогда ищем
+    файл по тем же трём значениям, что `save_schedule` кладёт в группу из
+    источника: уровень, факультет, курс. Если таких файлов несколько, гадать не
+    станем и вернём None: неверный список групп хуже пустого.
+
+    Связь `group.source` не трогаем: у асинхронной сессии дозагрузка вне
+    `await` запрещена, поэтому ищем только в списке.
+    """
+    if group is None:
+        return None
+    if group.source_id:
+        for source in sources:
+            if source.id == group.source_id:
+                return source
+    matches = [
+        s
+        for s in sources
+        if s.program_level is group.program_level
+        and (s.faculty or "") == (group.faculty or "")
+        and s.course == group.course
+    ]
+    return matches[0] if len(matches) == 1 else None
 
 
 def settings_json(
@@ -107,6 +163,7 @@ def settings_json(
     groups: list[Group],
     selected_group: Group | None,
     notify: bool = True,
+    selected_source: ScheduleSource | None = None,
 ) -> dict:
     """Данные экрана настроек: уровень -> факультет -> курс (файл) -> группа.
 
@@ -138,13 +195,11 @@ def settings_json(
             }
         )
 
-    # Источник ищем в уже прочитанном списке, а не через связь группы: у
-    # асинхронной сессии дозагрузка связи вне await запрещена, и такой обход
-    # держался бы лишь на том, что нужная строка случайно оказалась в сессии.
-    selected_source = next(
-        (s for s in sources if selected_group is not None and s.id == selected_group.source_id),
-        None,
-    )
+    # Источник приходит готовым (см. source_of_group). Не передали — ищем сами
+    # в уже прочитанном списке, а не через связь группы: у асинхронной сессии
+    # дозагрузка связи вне await запрещена.
+    if selected_source is None:
+        selected_source = source_of_group(sources, selected_group)
     return {
         "levels": levels,
         "groups": [{"id": g.id, "name": g.name} for g in groups],
@@ -163,6 +218,8 @@ def settings_json(
 
 # Длиннее имя преподавателя быть не может: столько вмещает lessons.teacher.
 TEACHER_NAME_MAX = 128
+# И адрес файла: столько вмещает schedule_sources.url.
+SOURCE_URL_MAX = 500
 
 
 def clean_prefs(raw) -> dict:
