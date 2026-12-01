@@ -39,7 +39,7 @@ def semester_bounds() -> tuple[date, date]:
 # Версия формата ответа /api/schedule. Её поднимают руками, когда меняется
 # структура JSON: файл на сайте при этом прежний, ETag совпал бы, и у людей
 # в кэше остался бы ответ, который новое приложение уже не понимает.
-SCHEDULE_FORMAT_VERSION = 2
+SCHEDULE_FORMAT_VERSION = 3
 
 
 def schedule_etag(group: Group, stamp: str, today: date) -> str:
@@ -274,26 +274,33 @@ def _lesson_json(lesson: Lesson) -> dict:
     }
 
 
-def _day_dates_label(week: int, weekday: int, start: date, end: date) -> str:
-    """«01 · 15 · 29 сент» — как в макете: даты этого дня в первом месяце."""
+def _day_dates_label(
+    week: int, weekday: int, start: date, end: date, today: date
+) -> str:
+    """«04 · 18 ноя» — даты этого дня недели в текущем месяце.
+
+    Месяц берётся по сегодняшней дате, прижатой к границам семестра: до
+    начала занятий — первый месяц, после конца — последний. Если в этом
+    месяце такого дня нет (семестр кончается в его первых числах), берётся
+    ближайший следующий месяц с датами, а за ним — последний.
+    """
     first_monday = start - timedelta(days=start.weekday())
     anchor = first_monday + timedelta(days=7 if week == 2 else 0)
-    out: list[str] = []
-    month = None
-    for k in range(0, 30):
-        day = anchor + timedelta(days=k * 14 + weekday - 1)
-        if day > end:
-            break
-        if day < start:
-            continue
-        if month is None:
-            month = day.month
-        if day.month != month:
-            break
-        out.append(f"{day.day:02d}")
-    if not out:
+    by_month: dict[tuple[int, int], list[date]] = defaultdict(list)
+    day = anchor + timedelta(days=weekday - 1)
+    while day <= end:
+        if day >= start:
+            by_month[(day.year, day.month)].append(day)
+        day += timedelta(days=14)
+    if not by_month:
         return ""
-    return " · ".join(out) + f" {MONTH_SHORT[(month or start.month) - 1]}"
+    target = min(max(today, start), end)
+    key = (target.year, target.month)
+    if key not in by_month:
+        later = [k for k in by_month if k > key]
+        key = min(later) if later else max(by_month)
+    days = by_month[key]
+    return " · ".join(f"{d.day:02d}" for d in days) + f" {MONTH_SHORT[key[1] - 1]}"
 
 
 def week_occurrence(
@@ -388,7 +395,7 @@ def _layout(items: list[dict], today: date) -> dict:
                     "dow": weekday,
                     "short": DOW_SHORT[weekday - 1],
                     "name": DOW_FULL[weekday - 1],
-                    "dates": _day_dates_label(week, weekday, start, end),
+                    "dates": _day_dates_label(week, weekday, start, end, today),
                     "is_today": is_today,
                     "lessons": days_map.get(weekday, []),
                 }
