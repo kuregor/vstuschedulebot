@@ -77,11 +77,14 @@ DAYS_PER_WEEK = len(DAY_NAMES)
 
 # Название группы: «САПР-1.4», «ИВТ -160», «Ф - 169», «СП - 1П»,
 # «ПП-351 (мясо)», «ППМ 2» (у магистратуры дефиса иногда нет),
-# «УТС-1н», «ФТКМ - 1Св» (хвост после номера бывает и строчными).
+# «УТС-1н», «ФТКМ - 1Св» (хвост после номера бывает и строчными),
+# «ПрИн-166», «МиР-423» (строчные бывают и в самом названии), «Э-157/1».
 # Уточнение в скобках и пробелы к названию не относятся: перед проверкой их
 # убираем, а показываем группу уже в опрятном виде. Одиночное случайное
 # совпадение не страшно — колонки групп ищутся по строке с наибольшим их числом.
-GROUP_NAME_RE = re.compile(r"^[А-ЯЁA-Z]{1,6}-?\d+(?:\.\d+)?[А-ЯЁA-Zа-яё]{0,2}$")
+GROUP_NAME_RE = re.compile(
+    r"^[А-ЯЁA-Z][А-ЯЁA-Zа-яё]{0,5}-?\d+(?:\.\d+)?[А-ЯЁA-Zа-яё]{0,2}(?:/\d+)?$"
+)
 
 
 def _group_core(text: str) -> str:
@@ -93,13 +96,16 @@ def is_group_name(text: str) -> bool:
 
 
 def tidy_group_name(text: str) -> str:
-    """«ИВТ -160» -> «ИВТ-160», «ПП-351  (мясо)» -> «ПП-351 (мясо)»."""
+    """«ИВТ -160» -> «ИВТ-160», «ПП-351  (мясо)» -> «ПП-351 (мясо)», «ЭМЭ-357 /1» -> «ЭМЭ-357/1»."""
     out = re.sub(r"\s*-\s*", "-", text.strip(), count=1)
+    out = re.sub(r"\s*/\s*(?=\d)", "/", out)
     return re.sub(r"\s+", " ", out).strip()
 
 
 COURSE_RE = re.compile(r"(\d+)\s*курс", re.IGNORECASE)
-YEAR_RE = re.compile(r"(20\d{2})\s*[-–]\s*(20\d{2})")
+YEAR_RE = re.compile(r"(20\d{2})\s*[-–]\s*((?:20)?\d{2})\b")
+# «на I семестр», «на 2 семестр», «на 1-й семестр»
+TERM_RE = re.compile(r"\b(II|I|2|1)(?:\s*-?\s*о?й)?\s+семестр", re.IGNORECASE)
 FACULTY_RE = re.compile(r"\b(Ф[А-ЯЁ]{2,5})\b")
 
 LEVEL_MASTER = "master"
@@ -149,6 +155,9 @@ class ParsedSchedule:
     faculty: str = ""
     course: int | None = None
     year_start: int | None = None
+    term: int | None = None  # 1 — осенний семестр, 2 — весенний, по шапке
+    # числа из колонок месяцев: (неделя, день недели, месяц, число)
+    block_days: list[tuple[int, int, int, int]] = field(default_factory=list)
     title: str = ""
     groups: list[str] = field(default_factory=list)
     lessons: list[ParsedLesson] = field(default_factory=list)
@@ -522,6 +531,9 @@ def parse_workbook(path: str, filename: str = "") -> ParsedSchedule:
     m = YEAR_RE.search(header)
     if m:
         result.year_start = int(m.group(1))
+    m = TERM_RE.search(header)
+    if m:
+        result.term = 2 if m.group(1).upper() in ("II", "2") else 1
     m = FACULTY_RE.search(header)
     if m:
         result.faculty = m.group(1)
@@ -547,6 +559,11 @@ def parse_workbook(path: str, filename: str = "") -> ParsedSchedule:
     dates_of_block = {
         row0: block_dates(grid, month_cols, row0) for _w, _d, row0 in blocks
     }
+    result.block_days = [
+        (week, weekday, month, day)
+        for week, weekday, row0 in blocks
+        for month, day in dates_of_block[row0]
+    ]
 
     for idx, (name, gc0) in enumerate(group_cols):
         col_limit = group_cols[idx + 1][1] if idx + 1 < len(group_cols) else grid.ncols

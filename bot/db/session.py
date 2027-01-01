@@ -27,6 +27,8 @@ LATE_COLUMNS = [
     "ALTER TABLE lesson_notes ADD COLUMN IF NOT EXISTS remind_sent BOOLEAN "
     "DEFAULT FALSE NOT NULL",
     "ALTER TABLE users ADD COLUMN IF NOT EXISTS prefs JSONB",
+    "ALTER TABLE schedule_sources ADD COLUMN IF NOT EXISTS sem_start DATE",
+    "ALTER TABLE schedule_sources ADD COLUMN IF NOT EXISTS sem_end DATE",
 ]
 
 # Индексы и умолчания, в которых старая база разошлась с моделями. create_all

@@ -73,6 +73,11 @@ class ScheduleSource(Base):
     # Не совпали с нынешними — значит даты пересчитались от наших настроек, а
     # не от правки учебного отдела, и сравнивать их в этот раз нельзя.
     date_basis: Mapped[str] = mapped_column(String(64), default="")
+    # Семестр этого файла (см. bot/parsing/semester.py). По одним и тем же
+    # ссылкам сначала лежит осень, потом весна, и меняются файлы не разом.
+    # Пусто — файл разобран до появления колонок: семестр из настроек.
+    sem_start: Mapped[date | None] = mapped_column(Date)
+    sem_end: Mapped[date | None] = mapped_column(Date)
 
 
 class Group(Base):
@@ -149,6 +154,60 @@ class LessonDate(Base):
     on_date: Mapped[date] = mapped_column(Date, index=True)
 
     lesson: Mapped[Lesson] = relationship(back_populates="dates")
+
+
+class ExamSource(Base):
+    """Файл расписания экзаменов на сайте ВолгГТУ.
+
+    Отдельно от `schedule_sources` нарочно: тот каталог — это выбор курса в
+    настройках и файлы для парсера занятий, и экзамены среди них показались бы
+    лишними «курсами». Группу человек выбирает один раз, по расписанию пар, а
+    её экзамены находятся по названию (см. exam_service).
+    """
+
+    __tablename__ = "exam_sources"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    url: Mapped[str] = mapped_column(String(500), unique=True)
+    dep: Mapped[str] = mapped_column(String(16))  # раздел сайта: all или mag
+    program_level: Mapped[ProgramLevel] = mapped_column(
+        Enum(ProgramLevel, name="program_level")
+    )
+    title: Mapped[str] = mapped_column(String(128), default="")
+    # new — ещё не скачивали, ok, error
+    status: Mapped[str] = mapped_column(String(16), default="new")
+    message: Mapped[str] = mapped_column(Text, default="")
+    # Какой сессии файл: «2027-1» — зимняя 2026/27, «2027-2» — летняя. Файлы на
+    # сайте меняют по одному, и прошлая сессия соседствует там с новой.
+    session: Mapped[str] = mapped_column(String(8), default="")
+    exams_count: Mapped[int] = mapped_column(Integer, default=0)
+    etag: Mapped[str] = mapped_column(String(128), default="")
+    last_modified: Mapped[str] = mapped_column(String(64), default="")
+    fetched_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Версия парсера, которой разобран файл: сменилась — файл разбирается
+    # заново, хотя сайт и отвечает «не менялся».
+    parser_version: Mapped[int] = mapped_column(Integer, default=0)
+
+
+class Exam(Base):
+    """Экзамен группы. Группа записана названием, а не ссылкой на `groups`:
+    файлы экзаменов грузятся независимо от расписания пар, и группы в них
+    бывают такие, которых там нет."""
+
+    __tablename__ = "exams"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    source_id: Mapped[int] = mapped_column(
+        ForeignKey("exam_sources.id", ondelete="CASCADE"), index=True
+    )
+    group_name: Mapped[str] = mapped_column(String(32))
+    subject: Mapped[str] = mapped_column(Text)
+    teacher: Mapped[str] = mapped_column(Text, default="")
+    room: Mapped[str] = mapped_column(Text, default="")
+    # пусто — дату в файле разобрать не удалось, тогда смотреть date_text
+    on_date: Mapped[date | None] = mapped_column(Date)
+    date_text: Mapped[str] = mapped_column(String(32), default="")
+    start_time: Mapped[str] = mapped_column(String(5), default="")
 
 
 class User(Base):

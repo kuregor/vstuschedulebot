@@ -5,11 +5,13 @@
 
 const tg = window.Telegram?.WebApp;
 const SOURCE_URL = "https://www.vstu.ru/student/raspisaniya/zanyatiy/";
+const EXAMS_URL = "https://www.vstu.ru/student/raspisaniya/exam/";
 
 const TYPES = {
   lek: { label: "Лекция", color: "var(--lek)", tint: "var(--lek-tint)" },
   sem: { label: "Практика", color: "var(--sem)", tint: "var(--sem-tint)" },
   lab: { label: "Лаба", color: "var(--lab)", tint: "var(--lab-tint)" },
+  exam: { label: "Экзамен", color: "var(--exam)", tint: "var(--exam-tint)" },
 };
 const TYPE_ORDER = ["lek", "sem", "lab"];
 const DOW = ["ПН", "ВТ", "СР", "ЧТ", "ПТ", "СБ", "ВС"];
@@ -43,6 +45,10 @@ const state = {
   // terror — почему его расписание не загрузилось. teachers — справочник
   // для шторки выбора, читается при первом её открытии.
   teacher: "", tdata: null, tlessons: new Map(), terror: "", teachers: null,
+  // Экзамены: session — границы сессии с сервера (null — не выложена), exams —
+  // ответ /api/exams с отметкой, чей он. mode — что выбрал человек: "lessons",
+  // "exams" или "" — по календарю, см. examMode().
+  session: null, exams: null, eerror: "", mode: "",
 };
 
 const $ = (id) => document.getElementById(id);
@@ -414,6 +420,7 @@ function adoptPrefs(prefs, skip) {
   }
   if (!changed) return;
   render();
+  if (!currentExams()) loadExams();
   if (reload) loadTeacher(state.teacher);
 }
 
@@ -636,11 +643,18 @@ async function api(path, options = {}) {
 }
 
 function applyData(data) {
+  // Группу сменили с другого устройства — экзамены прежней уже не про неё.
+  const before = hasSchedule(state.data) ? state.data.group.id : 0;
+  const moved = before && hasSchedule(data) && data.group.id !== before;
   state.data = data;
   state.lessons = new Map();
   if (!data.empty) {
     data.weeks.forEach((week) => week.days.forEach((day) =>
       day.lessons.forEach((lesson) => state.lessons.set(lesson.id, lesson))));
+  }
+  if (moved) {
+    dropGroupExams();
+    loadExams();
   }
   render();
 }
@@ -676,6 +690,113 @@ async function loadSchedule(groupId, etag = "") {
     return;
   }
   writeCache({ etag: data.version, checkedAt: Date.now(), data });
+}
+
+/* ── экзамены ──────────────────────────────────────────────────────
+
+   В сессию вкладки «Расписание» и «Календарь» показывают экзамены, а не пары.
+   Переключаются они сами: границы сессии присылает сервер — с 1 января по
+   день последнего экзамена в университете. Кнопки «Пары | Экзамены» в шапке
+   дают посмотреть другое в любой момент, а после последнего экзамена исчезают
+   вместе с экзаменами. Ручной выбор живёт до закрытия
+   приложения и нигде не хранится. Запомненный «на время сессии» выбор
+   остался бы и после неё, и пары сами бы не вернулись.
+
+   Ответ /api/exams кэшируется так же, как расписание, отдельно для своей
+   группы и для каждого преподавателя. */
+const EXAMS_KEY = "exams";
+const EXAMS_CACHE_SIZE = 4;
+// Сколько первый запуск ждёт экзамены, прежде чем рисовать пары: без этого в
+// сессию на экране мелькало бы расписание пар.
+const EXAMS_FIRST_WAIT_MS = 2500;
+const GROUP_OWNER = "group";
+
+const examsOwner = () => (state.teacher ? `teacher:${state.teacher}` : GROUP_OWNER);
+const examsShape = (data) => Array.isArray(data.exams)
+  && (data.session === null || typeof data.session?.to === "string");
+
+/* Есть ли что переключать: экзамены выложены, и последний ещё не прошёл. День
+   сверяем и здесь, а не только на сервере: в кэше может лежать сессия, которая
+   вчера кончилась. */
+const sessionOpen = () => !!state.session && mskNow().day <= state.session.to;
+const inSession = () => sessionOpen() && mskNow().day >= state.session.from;
+
+/* Что сейчас показывать на «Расписании» и «Календаре». */
+const examMode = () => state.tab !== "settings" && sessionOpen()
+  && (state.mode ? state.mode === "exams" : inSession());
+
+/* Экзамены того, кто сейчас на экране; null — ещё не пришли. */
+const currentExams = () =>
+  (state.exams && state.exams.owner === examsOwner() ? state.exams.data : null);
+
+function readExamBoxes() {
+  const all = readJson(EXAMS_KEY);
+  return all && typeof all === "object" && !Array.isArray(all) ? all : {};
+}
+
+function writeExamBox(owner, box) {
+  const all = readExamBoxes();
+  all[owner] = Object.assign({ format: CACHE_FORMAT }, box);
+  // своя группа остаётся всегда, вытесняются давно открытые преподаватели
+  Object.keys(all).filter((key) => key !== GROUP_OWNER)
+    .sort((a, b) => (all[b].checkedAt || 0) - (all[a].checkedAt || 0))
+    .slice(EXAMS_CACHE_SIZE)
+    .forEach((old) => delete all[old]);
+  writeJson(EXAMS_KEY, all);
+}
+
+function dropGroupExams() {
+  const all = readExamBoxes();
+  delete all[GROUP_OWNER];
+  writeJson(EXAMS_KEY, all);
+  if (state.exams?.owner === GROUP_OWNER) state.exams = null;
+}
+
+function applyExams(owner, data) {
+  state.session = data.session;
+  state.exams = { owner, data };
+  state.eerror = "";
+}
+
+/* Из кэша сразу, у сервера — условным запросом. Ошибку показывает только
+   экран экзаменов: расписанию пар она не мешает. */
+let examsTicket = 0;
+async function loadExams() {
+  const ticket = ++examsTicket;
+  const owner = examsOwner();
+  const saved = readExamBoxes()[owner];
+  const cached = validBox(saved, examsShape) ? saved : null;
+  state.eerror = "";
+  if (cached) {
+    applyExams(owner, cached.data);
+    render();
+    if (trusted(cached)) return;
+  }
+  const query = state.teacher ? `?name=${encodeURIComponent(state.teacher)}` : "";
+  try {
+    const data = await api(`/api/exams${query}`,
+      cached ? { headers: { "If-None-Match": cached.etag } } : {});
+    if (ticket !== examsTicket) return;  // следом ушёл запрос новее
+    if (data === NOT_MODIFIED) {
+      writeExamBox(owner, Object.assign(cached, { checkedAt: Date.now() }));
+      return;
+    }
+    writeExamBox(owner, { etag: data.version, checkedAt: Date.now(), data });
+    applyExams(owner, data);
+    render();
+  } catch (err) {
+    console.warn("экзамены не загрузились:", err);
+    if (ticket !== examsTicket || currentExams()) return;
+    state.eerror = explainFailure(err);
+    render();
+  }
+}
+
+function pickMode(mode) {
+  haptic();
+  state.mode = mode;
+  render();
+  toTop();
 }
 
 /* ── режим преподавателя ─────────────────────────────────────────── */
@@ -750,6 +871,7 @@ function resetTeacher() {
   state.terror = "";
   writeTeacher("");
   pushPrefs("teacher");
+  loadExams();
 }
 
 function pickTeacher(name) {
@@ -763,6 +885,7 @@ function pickTeacher(name) {
   render();
   toTop();
   loadTeacher(name);
+  loadExams();
 }
 
 function clearTeacher() {
@@ -834,6 +957,43 @@ function fitTitle() {
 
 /* «18 пар · 20 групп» под именем преподавателя. */
 const groupsWord = (n) => `${n} ${plural(n, "группа", "группы", "групп")}`;
+const examsWord = (n) => `${n} ${plural(n, "экзамен", "экзамена", "экзаменов")}`;
+
+/* «сегодня», «завтра», «через 5 дней» — сколько до экзамена. */
+function daysAhead(day) {
+  const left = daysBetween(mskNow().day, day);
+  if (left < 0) return "прошёл";
+  if (left === 0) return "сегодня";
+  if (left === 1) return "завтра";
+  return `через ${left} ${plural(left, "день", "дня", "дней")}`;
+}
+
+/* То же для шапки: рядом имя преподавателя, и «через 10 дней» съедало его. */
+const soonLabel = (day) =>
+  (daysBetween(mskNow().day, day) <= 1 ? daysAhead(day) : shortDate(day));
+
+/* Экзамены, которые ещё впереди, включая сегодняшний. */
+const examsAhead = (exams) => exams.filter((exam) => exam.date && exam.date >= mskNow().day);
+
+function examsSummary(exams) {
+  const groups = new Set(exams.flatMap((exam) => exam.groups || []));
+  return groups.size ? `${examsWord(exams.length)} · ${groupsWord(groups.size)}`
+    : examsWord(exams.length);
+}
+
+/* «Пары | Экзамены» — есть, только пока сессия не кончилась (см. sessionOpen). */
+function modeSwitch() {
+  const seg = el("div", "seg mode-seg");
+  const on = examMode();
+  [["lessons", "Пары", !on], ["exams", "Экзамены", on]].forEach(([mode, label, active]) => {
+    const btn = el("button", active ? "on" : null, label);
+    btn.type = "button";
+    btn.setAttribute("aria-pressed", String(active));
+    btn.onclick = () => pickMode(mode);
+    seg.append(btn);
+  });
+  return seg;
+}
 
 function renderTopbar() {
   const bar = $("topbar");
@@ -841,6 +1001,8 @@ function renderTopbar() {
   const data = current();
   const loaded = hasSchedule(data);
   const tmode = teacherMode();
+  const emode = examMode();
+  const exams = currentExams()?.exams || [];
 
   const row = el("div", "topbar-row");
   // В режиме преподавателя заголовок — кнопка: имя со стрелкой вниз
@@ -859,7 +1021,8 @@ function renderTopbar() {
     // «Преподаватель» уже написано на зелёной кнопке справа — под именем
     // только счёт, иначе на узком телефоне подпись уходит в многоточие
     title = state.teacher;
-    sub = loaded
+    if (emode) sub = currentExams() ? examsSummary(exams) : "загружаем экзамены…";
+    else sub = loaded
       ? `${pluralPairs(data.teacher.lessons).toLowerCase()} · ${groupsWord(data.teacher.groups)}`
       : "загружаем расписание…";
   } else if (loaded) {
@@ -895,7 +1058,12 @@ function renderTopbar() {
     };
     right.append(pill);
   }
-  if (loaded) {
+  const next = emode ? examsAhead(exams)[0] : null;
+  if (next) {
+    const soon = el("div", "now-col");
+    soon.append(el("div", "now-label", "ЭКЗАМЕН"), el("div", "now-week", soonLabel(next.date)));
+    right.append(soon);
+  } else if (loaded && !emode) {
     const now = el("div", "now-col");
     now.append(el("div", "now-label", "СЕЙЧАС"),
       el("div", "now-week", `Неделя ${data.semester.current_week}`));
@@ -906,6 +1074,19 @@ function renderTopbar() {
   fitTitle();
 
   if (state.tab === "settings") {
+    syncTopbarHeight();
+    return;
+  }
+
+  if (sessionOpen()) bar.append(modeSwitch());
+  if (emode) {
+    if (exams.length) {
+      const left = el("div", "busy-row");
+      left.append(el("span", "label", "Осталось экзаменов:"),
+        el("span", "value", `${examsAhead(exams).length} / ${exams.length}`),
+        el("span", "year", state.session.key.slice(0, 4)));
+      bar.append(left);
+    }
     syncTopbarHeight();
     return;
   }
@@ -1094,6 +1275,11 @@ function renderList() {
   const view = $("view");
   const wrap = el("div", "list");
   const weeks = current().weeks.filter((w) => state.filter === "both" || String(w.id) === state.filter);
+  const { start, title } = current().semester;
+  // Новый семестр уже загружен, но ещё не начался — говорим, с какого дня пары
+  if (mskNow().day < start) {
+    wrap.append(el("div", "exam-note between", `${title}: занятия с ${dayMonth(start)}.`));
+  }
 
   weeks.forEach((week) => {
     // пустые дни в финальном макете скрыты; в режиме «реальные пары» день
@@ -1161,15 +1347,164 @@ function renderList() {
   view.replaceChildren(wrap);
 }
 
+/* ── экзамены: список ────────────────────────────────────────────── */
+
+const dayMonth = (day) => {
+  const [, m, d] = day.split("-").map(Number);
+  return `${d} ${MONTHS_GEN[m - 1]}`;
+};
+const dowOf = (day) => (new Date(`${day}T00:00:00Z`).getUTCDay() + 6) % 7;
+
+/* Строка экзамена: в списке — кнопка, в шторке дня — просто блок. */
+function examNode(exam, tag) {
+  const node = el(tag, "lesson");
+  const bar = el("div", "lesson-bar");
+  bar.style.background = paint("exam").color;
+  const main = el("div", "lesson-main");
+  main.append(el("div", "lesson-title", exam.title));
+  const meta = el("div", "lesson-meta");
+  const badge = el("span", "type-badge", paint("exam").label);
+  badge.style.background = paint("exam").color;
+  meta.append(badge);
+  if (exam.room) meta.append(el("span", "lesson-room", exam.room));
+  if (whoOf(exam)) meta.append(el("span", "lesson-teacher", whoOf(exam)));
+  main.append(meta);
+  node.append(bar, main);
+  return node;
+}
+
+function examSlot(exam, tag) {
+  const slot = el("div", "slot");
+  slot.style.background = paint("exam").tint;
+  const time = el("div", "slot-time");
+  time.append(el("div", "start", exam.start || "—"));
+  const list = el("div", "slot-items");
+  const node = examNode(exam, tag);
+  if (tag === "button") node.onclick = () => { haptic(); openExamSheet(exam); };
+  list.append(node);
+  slot.append(time, list);
+  return slot;
+}
+
+/* Одним списком по дням: чётных и нечётных недель в сессии нет, а экзамен
+   бывает и в воскресенье, которого в сетке пар не существует. */
+function renderExamList() {
+  const { exams, exam_group: examGroup } = currentExams();
+  const wrap = el("div", "list");
+  const block = el("div", "week");
+
+  const dated = exams.filter((exam) => exam.date);
+  const head = el("div", "week-head exams");
+  head.append(el("span", "label", state.session.title.toUpperCase()));
+  if (dated.length) {
+    head.append(el("span", "range",
+      `${shortDate(dated[0].date)} – ${shortDate(dated[dated.length - 1].date)}`));
+  }
+  head.append(el("span", "count", examsWord(exams.length)));
+  block.append(head);
+
+  if (examGroup) {
+    block.append(el("div", "exam-note", `В файле экзаменов группа записана как ${examGroup}.`));
+  }
+
+  const byDay = new Map();
+  exams.forEach((exam) => {
+    if (!byDay.has(exam.date)) byDay.set(exam.date, []);
+    byDay.get(exam.date).push(exam);
+  });
+  const today = mskNow().day;
+  byDay.forEach((items, day) => {
+    const past = day && day < today;
+    const card = el("div", `day${day === today ? " today" : ""}${past ? " past" : ""}`);
+    const top = el("div", "day-head");
+    if (day) {
+      top.append(el("span", "short", DOW[dowOf(day)]), el("span", "name", dayMonth(day)));
+      if (day === today) top.append(el("span", "badge", "СЕГОДНЯ"));
+      else top.append(el("span", "dates", daysAhead(day)));
+    } else {
+      // дату в файле разобрать не удалось — показываем запись как есть
+      const raw = items.map((exam) => exam.date_text).find(Boolean);
+      top.append(el("span", "name", "Дата не распознана"));
+      if (raw) top.append(el("span", "dates", `в файле: ${raw}`));
+    }
+    const slots = el("div", "slots");
+    items.forEach((exam) => slots.append(examSlot(exam, "button")));
+    card.append(top, slots);
+    block.append(card);
+  });
+  wrap.append(block);
+
+  const foot = el("div", "foot");
+  const link = el("a", null, "источник: расписание экзаменов ВолгГТУ");
+  link.href = EXAMS_URL;
+  link.target = "_blank";
+  link.rel = "noopener";
+  foot.append(link);
+  wrap.append(foot);
+  $("view").replaceChildren(wrap);
+}
+
+/* Экран экзаменов целиком -> false, если показать нечего и не о чем сказать:
+   группа ещё не выбрана или её расписание не загрузилось, и об этом скажет
+   обычный экран. */
+function renderExams() {
+  const box = currentExams();
+  if (!teacherMode() && !hasSchedule(state.data) && !box?.exams.length) return false;
+  if (!box) {
+    if (state.eerror) showError(state.eerror, () => { loadExams(); render(); });
+    else $("view").replaceChildren(loadingBox("Загружаем экзамены…"));
+    return true;
+  }
+  if (!box.exams.length) {
+    const empty = el("div", "state");
+    const who = teacherMode() ? "этого преподавателя" : `группы ${state.data.group.name}`;
+    empty.append(el("b", null, "Экзаменов нет"),
+      el("div", null, `В файлах экзаменов на сайте ВолгГТУ ${who} нет.`));
+    const back = el("button", "close-btn", "Показать пары");
+    back.onclick = () => pickMode("lessons");
+    empty.append(back);
+    $("view").replaceChildren(empty);
+    return true;
+  }
+  if (state.tab === "list") renderExamList();
+  else renderCalendar();
+  return true;
+}
+
+/* Экзамены в том виде, в каком календарь ждёт пары: месяцы от первого до
+   последнего экзамена и указатель «дата -> id». */
+function examCalendar() {
+  const index = {};
+  const lessons = new Map();
+  currentExams().exams.forEach((exam) => {
+    if (!exam.date) return;
+    (index[exam.date] = index[exam.date] || []).push(exam.id);
+    lessons.set(exam.id, Object.assign({ type: "exam" }, exam));
+  });
+  const days = Object.keys(index).sort();
+  const months = [];
+  if (days.length) {
+    let [year, month] = days[0].split("-").map(Number);
+    const last = days[days.length - 1].slice(0, 7);
+    while (iso(year, month, 1).slice(0, 7) <= last) {
+      months.push({ year, month, name: MONTHS_NOM[month - 1] });
+      month += 1;
+      if (month > 12) { month = 1; year += 1; }
+    }
+  }
+  return { months, index, lessons, today: mskNow().day };
+}
+
 /* ── вкладка «Календарь» ─────────────────────────────────────────── */
 
 function renderCalendar() {
   const view = $("view");
-  const wrap = el("div", "cal");
-  const data = current();
-  const lessons = currentLessons();
+  const emode = examMode();
+  const wrap = el("div", `cal${emode ? " exams" : ""}`);
+  const data = emode ? examCalendar() : current();
+  const lessons = emode ? data.lessons : currentLessons();
   const index = data.index;
-  const today = data.semester.today;
+  const today = emode ? data.today : data.semester.today;
 
   data.months.forEach((month) => {
     const card = el("div", "month");
@@ -1217,14 +1552,19 @@ function renderCalendar() {
           });
         cell.append(dots);
       }
-      cell.onclick = () => { haptic(); openDaySheet(key, ids); };
+      cell.onclick = () => {
+        haptic();
+        if (emode) openExamDaySheet(key, ids.map((id) => lessons.get(id)));
+        else openDaySheet(key, ids);
+      };
       cells.append(cell);
     }
     card.append(cells);
     wrap.append(card);
   });
 
-  wrap.append(el("div", "foot", "один кружок — одна пара, цвет — тип занятия"));
+  wrap.append(el("div", "foot", emode ? "один кружок — один экзамен"
+    : "один кружок — одна пара, цвет — тип занятия"));
   view.replaceChildren(wrap);
 }
 
@@ -1714,6 +2054,55 @@ function openLessonSheet(lesson) {
   });
 }
 
+function openExamSheet(exam) {
+  openSheet((sheet) => {
+    const tags = el("div", "sheet-tags");
+    const badge = el("span", "type-badge", paint("exam").label);
+    badge.style.background = paint("exam").color;
+    badge.style.padding = "3px 6px";
+    badge.style.borderRadius = "6px";
+    tags.append(badge, el("span", "sheet-when", exam.date
+      ? `${dayMonth(exam.date)} · ${DOW_FULL[dowOf(exam.date)]}`
+      : `дата в файле: ${exam.date_text || "не указана"}`));
+    sheet.append(tags, el("div", "sheet-title", exam.title));
+
+    const facts = el("div", "facts");
+    const timeFact = el("div", "fact");
+    timeFact.append(el("div", "cap", "НАЧАЛО"), el("div", "val mono", exam.start || "—"),
+      el("div", "sub", exam.start ? (exam.date ? daysAhead(exam.date) : "")
+        : "в файле не указано"));
+    const roomFact = el("div", "fact");
+    roomFact.append(el("div", "cap", "АУДИТОРИЯ"), el("div", "val", exam.room || "—"));
+    facts.append(timeFact, roomFact);
+    sheet.append(facts);
+
+    if (exam.teacher) {
+      sheet.append(el("div", "sheet-cap", "ПРЕПОДАВАТЕЛЬ"), el("div", "exam-who", exam.teacher));
+    }
+    if (exam.groups?.length) {
+      const chips = el("div", "chips");
+      exam.groups.forEach((group) => chips.append(el("span", "chip", group)));
+      sheet.append(el("div", "sheet-cap", "ГРУППЫ"), chips);
+    }
+  });
+}
+
+function openExamDaySheet(day, exams) {
+  openSheet((sheet) => {
+    const head = el("div", "sheet-day-head");
+    head.append(el("span", "title", dayMonth(day)), el("span", "dow", DOW_FULL[dowOf(day)]));
+    if (exams.length) head.append(el("span", "week", daysAhead(day)));
+    sheet.append(head);
+    if (!exams.length) {
+      sheet.append(el("div", "free-day", "Экзаменов нет"));
+      return;
+    }
+    const list = el("div", "sheet-list");
+    exams.forEach((exam) => list.append(examSlot(exam, "div")));
+    sheet.append(list);
+  });
+}
+
 function openDaySheet(isoDate, ids) {
   const lessons = ids.map((id) => currentLessons().get(id)).filter(Boolean)
     .sort((a, b) => a.start.localeCompare(b.start));
@@ -2182,9 +2571,11 @@ async function pickGroup(group) {
   writeNotes(state.notes);
   // «ведут у группы» в шторке преподавателя было про прежнюю группу
   state.teachers = null;
+  dropGroupExams();
   // Группу выбирают, чтобы увидеть её расписание, — режим преподавателя
   // тут только мешал бы.
   if (state.teacher) resetTeacher();
+  else loadExams();
   // Загрузку и ошибку с «Повторить» рисует render() по pending и failure.
   state.failure = "";
   state.pending = true;
@@ -2260,6 +2651,8 @@ function render() {
 
   if (state.tab === "settings") {
     renderSettings();
+  } else if (examMode() && renderExams()) {
+    // экран уже нарисован
   } else if (teacherMode() && !state.tdata) {
     // расписание преподавателя ещё идёт или не пришло; кнопка в шапке
     // при этом на месте — к своей группе можно вернуться в любой момент
@@ -2276,7 +2669,7 @@ function render() {
     if (state.tab === "list") renderList();
     else renderCalendar();
   } else if (!data && state.failure) {
-    showError(state.failure, loadGroup);
+    showError(state.failure, () => loadGroup());
   } else if (!data && state.pending) {
     $("view").replaceChildren(loadingBox("Загружаем расписание…"));
   } else if (!data || data.empty) {
@@ -2384,8 +2777,15 @@ let resumedAt = Date.now();
 
 function resumed() {
   const now = Date.now();
-  if (now - resumedAt < CACHE_TRUST_MS && localIso(resumedAt) === localIso(now)) return;
+  const sameDay = localIso(resumedAt) === localIso(now);
+  if (now - resumedAt < CACHE_TRUST_MS && sameDay) return;
   resumedAt = now;
+  if (!sameDay) {
+    // Новый день: сессия могла начаться или кончиться, вчерашний выбор
+    // «Пары | Экзамены» этому не помеха.
+    state.mode = "";
+    render();
+  }
   revalidate();
 }
 
@@ -2403,6 +2803,7 @@ function revalidate() {
       warnIfExpired(err);
     });
   refreshNotes();
+  loadExams();
   if (state.teacher) loadTeacher(state.teacher);
 }
 
@@ -2435,16 +2836,17 @@ async function loadInitial() {
   // Настройки сверяются с ботом параллельно со всем остальным: копия на
   // устройстве пропадает с каждой сменой адреса туннеля.
   syncPrefs();
+  const exams = loadExams();
   if (state.teacher) {
     render();
     loadTeacher(state.teacher);
   }
-  await loadGroup();
+  await loadGroup(exams);
 }
 
 /* Расписание своей группы: из кэша сразу, у сервера — условным запросом.
    Она же — «Повторить» на экране ошибки первой загрузки. */
-async function loadGroup() {
+async function loadGroup(exams = null) {
   state.failure = "";
   let cached = readCache();
   if (cached) {
@@ -2483,6 +2885,10 @@ async function loadGroup() {
   state.pending = true;
   render();
   try {
+    if (exams) {
+      await Promise.race([exams,
+        new Promise((done) => setTimeout(done, EXAMS_FIRST_WAIT_MS))]);
+    }
     await loadSchedule();
     refreshNotes();
   } catch (err) {

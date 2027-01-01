@@ -12,7 +12,9 @@ from collections import defaultdict
 from datetime import date, datetime, timedelta
 
 from ..config import settings
-from ..db.models import Group, Lesson, ProgramLevel, ScheduleSource
+from ..db.models import Exam, Group, Lesson, ProgramLevel, ScheduleSource
+from ..parsing.semester import Semester
+from ..services.exam_service import SessionWindow, merge_streams
 from ..services.notes_service import fold_subject
 from ..services.teacher_service import SUBJECTS_IN_DIRECTORY, TeacherSummary
 from ..utils.formatting import (
@@ -358,6 +360,7 @@ def schedule_json(
     lessons: list[Lesson],
     today: date | None = None,
     version: str = "",
+    semester: Semester | None = None,
 ) -> dict:
     items = [_lesson_json(lesson) for lesson in _in_grid_order(lessons)]
     return {
@@ -365,18 +368,19 @@ def schedule_json(
         # и в ответ получает 304 без тела.
         "version": version,
         "group": group_json(group),
-        **_layout(items, today or date.today()),
+        **_layout(items, today or date.today(), semester),
     }
 
 
-def _layout(items: list[dict], today: date) -> dict:
+def _layout(items: list[dict], today: date, semester: Semester | None = None) -> dict:
     """Недели, дни, месяцы календаря и индекс дат — из готовых строк пар.
 
     Общая часть расписания группы и преподавателя: чья это сетка, ей не
     важно. Пары приходят уже упорядоченными (см. `_in_grid_order`), внутри
-    дня этот порядок сохраняется.
+    дня этот порядок сохраняется. Семестр — тот, за который файл; не передали —
+    из настроек.
     """
-    start, end = semester_bounds()
+    start, end = (semester.start, semester.end) if semester else semester_bounds()
 
     by_week: dict[int, dict[int, list[dict]]] = defaultdict(lambda: defaultdict(list))
     for item in items:
@@ -458,6 +462,59 @@ def _layout(items: list[dict], today: date) -> dict:
     }
 
 
+# ── экзамены ───────────────────────────────────────────────────────────
+
+# Версия формата ответа /api/exams — то же, что SCHEDULE_FORMAT_VERSION выше.
+EXAMS_FORMAT_VERSION = 1
+
+
+def exams_etag(owner: str, stamp: str, today: date) -> str:
+    """Версия ответа /api/exams. `owner` — чьи экзамены: группа или преподаватель.
+
+    Дата входит в метку потому, что кончившуюся сессию сервер перестаёт
+    отдавать, хотя файлы на сайте прежние.
+    """
+    raw = "|".join([str(EXAMS_FORMAT_VERSION), "exams", owner, stamp, today.isoformat()])
+    return '"' + hashlib.sha1(raw.encode()).hexdigest()[:16] + '"'
+
+
+def exams_json(
+    window: SessionWindow | None,
+    exams: list[Exam],
+    *,
+    exam_group: str = "",
+    with_groups: bool = False,
+    version: str = "",
+) -> dict:
+    """Экзамены группы или преподавателя и границы сессии.
+
+    `session` — None, пока экзамены не выложены и после последнего экзамена:
+    приложение тогда не показывает и самого переключателя. `exam_group` — как группа записана в
+    файле экзаменов, если иначе, чем в расписании пар.
+    """
+    rows = merge_streams(exams) if with_groups else [(exam, []) for exam in exams]
+    items = []
+    for exam, groups in rows:
+        item = {
+            "id": exam.id,
+            "date": exam.on_date.isoformat() if exam.on_date else "",
+            "date_text": "" if exam.on_date else exam.date_text,
+            "start": exam.start_time,
+            "title": exam.subject,
+            "teacher": exam.teacher,
+            "room": exam.room,
+        }
+        if with_groups:
+            item["groups"] = sorted(groups, key=_natural)
+        items.append(item)
+    return {
+        "version": version,
+        "session": window.json() if window is not None else None,
+        "exam_group": exam_group,
+        "exams": items,
+    }
+
+
 # ── преподаватель ──────────────────────────────────────────────────────
 
 
@@ -496,6 +553,7 @@ def teacher_json(
     rows: list[tuple[Lesson, str]],
     today: date | None = None,
     version: str = "",
+    semesters: dict[str, Semester] | None = None,
 ) -> dict:
     """Расписание преподавателя по всем группам — в той же раскладке, что у группы.
 
@@ -508,7 +566,19 @@ def teacher_json(
 
     `id` сводной пары — меньший из id её строк, `ids` — все: по ним
     приложение узнаёт пару своей группы и вешает на неё заметки.
+
+    `semesters` — семестр файла каждой группы. Пока учебный отдел меняет файлы,
+    у одних групп уже новый семестр, у других прошлый; показываем пары только
+    самого нового — прошлые к этому времени кончились.
     """
+    semester = None
+    if semesters:
+        newest = max(s.key for s in semesters.values())
+        current = [s for s in semesters.values() if s.key == newest]
+        semester = Semester(min(s.start for s in current), max(s.end for s in current))
+        rows = [
+            row for row in rows if row[1] not in semesters or semesters[row[1]].key == newest
+        ]
     merged: dict[tuple, list[tuple[Lesson, str]]] = {}
     for lesson, group_name in rows:
         days = tuple(sorted(d.on_date for d in lesson.dates))
@@ -544,7 +614,7 @@ def teacher_json(
     return {
         "version": version,
         "teacher": {"name": name, "lessons": len(body), "groups": len(groups)},
-        **_layout(body, today or date.today()),
+        **_layout(body, today or date.today(), semester),
     }
 
 

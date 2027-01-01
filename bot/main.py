@@ -16,7 +16,7 @@ from aiogram.types import BotCommand
 from .config import settings
 from .db.session import SessionLocal, engine, init_db
 from .handlers import schedule
-from .services import button_service, notify_service, source_service
+from .services import button_service, exam_service, notify_service, source_service
 from .webapp import public_url
 from .webapp.server import start_webapp
 
@@ -212,6 +212,20 @@ async def _refresh_round() -> float:
     return normal
 
 
+async def _refresh_exams_round() -> float:
+    """Один обход раздела экзаменов -> через сколько секунд идти снова.
+
+    Своим шагом, а не внутри `_refresh_round`: сбой экзаменов не должен
+    объявлять неудачным обновление пар, и наоборот.
+    """
+    try:
+        if await exam_service.refresh_exams():
+            return settings.refresh_hours * 3600
+    except Exception:  # сеть или база — попробуем скоро
+        log.exception("Обновление экзаменов не удалось")
+    return REFRESH_RETRY_SECONDS
+
+
 async def _keep_schedules_fresh() -> None:
     """Держит в базе все расписания каталога.
 
@@ -221,9 +235,12 @@ async def _keep_schedules_fresh() -> None:
     отдел правит файлы по тем же адресам, и пока файл не менялся, проверка
     стоит один ответ 304 без тела. Новые группы из обновлённого файла
     добавляются в таблицу groups, старые не удаляются.
+
+    Экзамены обходятся следом тем же кругом: их полтора десятка файлов, и
+    отдельная задача со своим расписанием им не нужна.
     """
     while True:
-        await asyncio.sleep(await _refresh_round())
+        await asyncio.sleep(min(await _refresh_round(), await _refresh_exams_round()))
 
 
 async def _deliver_messages(bot: Bot) -> None:
