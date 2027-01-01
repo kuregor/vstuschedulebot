@@ -14,6 +14,8 @@
   --sem-tint: oklch(0.97 0.02 65);
   --lab: oklch(0.55 0.09 25);
   --lab-tint: oklch(0.97 0.02 25);
+  --exam: oklch(0.5 0.11 285);
+  --exam-tint: oklch(0.97 0.018 285);
 
   --safe-top: env(safe-area-inset-top, 0px);
   --safe-bottom: env(safe-area-inset-bottom, 0px);
@@ -141,6 +143,7 @@ body::-webkit-scrollbar,
   background: var(--ink); color: var(--card);
 }
 .week-head.w2 { background: var(--accent); }
+.week-head.exams { background: var(--exam); }
 .week-head .label { font-size: 12.5px; font-weight: 800; letter-spacing: 0.3px; }
 .week-head .range { font-family: 'JetBrains Mono', monospace; font-size: 10px; opacity: 0.75; }
 .week-head .count { margin-left: auto; font-size: 10.5px; font-weight: 700; opacity: 0.8; }
@@ -151,6 +154,8 @@ body::-webkit-scrollbar,
 }
 .day.today { border-color: var(--accent); }
 .day.empty { background: rgba(255, 254, 251, 0.55); }
+/* сданный экзамен: остаётся в списке, но не спорит с тем, что впереди */
+.day.past { opacity: 0.55; }
 
 .day-head { display: flex; align-items: center; gap: 8px; padding: 11px 13px 9px; }
 .day-head .short { font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 700; color: var(--accent); letter-spacing: 0.5px; }
@@ -198,6 +203,10 @@ body::-webkit-scrollbar,
 .lesson-teacher { font-size: 11px; font-weight: 500; color: rgba(23, 22, 26, 0.7); }
 .lesson-dates { font-family: 'JetBrains Mono', monospace; font-size: 10.5px; font-weight: 500; color: rgba(23, 22, 26, 0.74); letter-spacing: 0.2px; }
 
+.exam-note { padding: 0 4px; font-size: 11px; font-weight: 500; line-height: 1.4; color: rgba(23, 22, 26, 0.62); text-wrap: pretty; }
+.exam-note.between { padding-top: 14px; margin-bottom: -14px; }
+.exam-who { font-size: 13px; font-weight: 600; line-height: 1.35; }
+
 .foot { text-align: center; font-family: 'JetBrains Mono', monospace; font-size: 10px; color: rgba(23, 22, 26, 0.4); padding-top: 6px; }
 .foot a { color: var(--accent); font-weight: 500; text-decoration: none; }
 
@@ -225,6 +234,7 @@ body::-webkit-scrollbar,
 .cell.pad { border-color: transparent; background: transparent; cursor: default; }
 .cell.sun { background: transparent; }
 .cell.busy { background: oklch(0.96 0.022 155); border-color: rgba(61, 107, 87, 0.35); }
+.cal.exams .cell.busy { background: var(--exam-tint); border-color: oklch(0.5 0.11 285 / 0.4); }
 .cell.today { box-shadow: 0 0 0 2px var(--accent); }
 .cell:active { filter: brightness(0.97); }
 .cell .num { font-family: 'JetBrains Mono', monospace; font-size: 12px; font-weight: 500; color: rgba(23, 22, 26, 0.45); line-height: 1; }

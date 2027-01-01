@@ -7,6 +7,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from ..db.models import Group, Lesson, ScheduleSource, User
+from ..parsing.semester import Semester
+from .import_service import semester_of
 
 
 async def get_group(session: AsyncSession, group_id: int) -> Group | None:
@@ -138,6 +140,24 @@ async def source_stamp(session: AsyncSession, source_id: int | None) -> str:
     if not etag and not last_modified:
         stamp += f"|{fetched_at.isoformat() if fetched_at else ''}"
     return stamp
+
+
+async def semester_of_source(session: AsyncSession, source_id: int | None) -> Semester:
+    """Семестр, за который сейчас лежит расписание в файле источника."""
+    source = await session.get(ScheduleSource, source_id) if source_id else None
+    return semester_of(source)
+
+
+async def semesters_of_groups(
+    session: AsyncSession, names: set[str]
+) -> dict[str, Semester]:
+    """{группа: семестр её файла} — преподавателю, чьи пары собраны из разных файлов."""
+    rows = await session.execute(
+        select(Group.name, ScheduleSource)
+        .join(ScheduleSource, ScheduleSource.id == Group.source_id)
+        .where(Group.name.in_(names))
+    )
+    return {name: semester_of(source) for name, source in rows}
 
 
 async def lessons_of_group(session: AsyncSession, group_id: int) -> list[Lesson]:

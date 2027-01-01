@@ -14,6 +14,7 @@ from sqlalchemy.exc import IntegrityError
 
 from ..config import settings
 from ..db.session import SessionLocal
+from ..services import exam_service as exams_svc
 from ..services import notes_service as notes_svc
 from ..services import schedule_service as svc
 from ..services import source_service as sources_svc
@@ -24,6 +25,8 @@ from .api import (
     TEACHER_NAME_MAX,
     clean_prefs,
     etag_matches,
+    exams_etag,
+    exams_json,
     schedule_etag,
     schedule_json,
     settings_json,
@@ -317,7 +320,8 @@ async def handle_schedule(request: web.Request) -> web.Response:
             return web.Response(status=304, headers={"ETag": etag})
 
         lessons = await svc.lessons_of_group(session, group.id)
-        payload = schedule_json(group, lessons, today, version=etag)
+        semester = await svc.semester_of_source(session, group.source_id)
+        payload = schedule_json(group, lessons, today, version=etag, semester=semester)
 
     return web.json_response(payload, headers={"ETag": etag})
 
@@ -360,13 +364,8 @@ async def handle_teachers(request: web.Request) -> web.Response:
     )
 
 
-async def handle_teacher(request: web.Request) -> web.Response:
-    """Расписание преподавателя по всем группам; при неизменившемся каталоге — 304.
-
-    Устроено как /api/schedule: версия считается по лёгкой строке на каждый
-    файл каталога, и если она совпала с присланной, пары не читаются вовсе.
-    """
-    user_id = _user_id(request)  # проверка подписи Telegram; расписание общее для всех
+def _query_teacher(request: web.Request) -> str:
+    """Имя преподавателя из адреса (?name=), приведённое к виду справочника."""
     raw_name = request.query.get("name", "")
     if len(raw_name) > 2 * TEACHER_NAME_MAX:  # до чистки: регулярки на длинной строке ни к чему
         raise _bad_request("Слишком длинное имя преподавателя")
@@ -375,6 +374,54 @@ async def handle_teacher(request: web.Request) -> web.Response:
         raise _bad_request("Не указан преподаватель")
     if len(name) > TEACHER_NAME_MAX:
         raise _bad_request("Слишком длинное имя преподавателя")
+    return name
+
+
+async def handle_exams(request: web.Request) -> web.Response:
+    """Экзамены: группы (?group_id= или выбранной) либо преподавателя (?name=).
+
+    Отдельно от /api/schedule: у экзаменов свои файлы и своя версия, и правка
+    одного не должна сбрасывать кэш другого. Вместе с экзаменами уходят
+    границы сессии — по ним приложение решает, что показывать первым.
+    """
+    user_id = _user_id(request)
+    name = _query_teacher(request) if "name" in request.query else ""
+    asked = None if name else _query_group(request)
+
+    async with SessionLocal() as session:
+        group = None
+        if not name:
+            group_id = await _group_for(session, asked, user_id)
+            group = await svc.get_group(session, group_id) if group_id else None
+        owner = f"teacher:{name}" if name else f"group:{group.id}:{group.name}" if group else ""
+        today = date.today()
+        etag = exams_etag(owner, await exams_svc.exams_stamp(session), today)
+        if etag_matches(request.headers.get("If-None-Match"), etag):
+            return web.Response(status=304, headers={"ETag": etag})
+
+        window = await exams_svc.current_window(session, today)
+        exams, exam_group = [], ""
+        if window is not None and name:
+            _throttle(DIRECTORY_LIMITER, user_id)  # выборка по всем группам
+            exams = await exams_svc.exams_of_teacher(session, name, window.key)
+        elif window is not None and group is not None:
+            found, exams = await exams_svc.exams_of_group(session, group, window.key)
+            if found and exams_svc.group_key(found) != exams_svc.group_key(group.name):
+                exam_group = found
+        payload = exams_json(
+            window, exams, exam_group=exam_group, with_groups=bool(name), version=etag
+        )
+    return web.json_response(payload, headers={"ETag": etag}, dumps=_dumps_utf8)
+
+
+async def handle_teacher(request: web.Request) -> web.Response:
+    """Расписание преподавателя по всем группам; при неизменившемся каталоге — 304.
+
+    Устроено как /api/schedule: версия считается по лёгкой строке на каждый
+    файл каталога, и если она совпала с присланной, пары не читаются вовсе.
+    """
+    user_id = _user_id(request)  # проверка подписи Telegram; расписание общее для всех
+    name = _query_teacher(request)
 
     async with SessionLocal() as session:
         today = date.today()
@@ -385,7 +432,8 @@ async def handle_teacher(request: web.Request) -> web.Response:
         rows = await teacher_svc.lessons_of_teacher(session, name)
         if not rows:
             raise web.HTTPNotFound(text="Такого преподавателя в расписаниях нет")
-        payload = teacher_json(name, rows, today, version=etag)
+        semesters = await svc.semesters_of_groups(session, {group for _, group in rows})
+        payload = teacher_json(name, rows, today, version=etag, semesters=semesters)
     return web.json_response(payload, headers={"ETag": etag}, dumps=_dumps_utf8)
 
 
@@ -515,7 +563,7 @@ async def handle_notify(request: web.Request) -> web.Response:
 
 
 async def handle_prefs(request: web.Request) -> web.Response:
-    """Личные настройки приложения: «Реальные пары», открытый преподаватель.
+    """Личные настройки приложения: открытый преподаватель.
 
     Раньше они жили только в localStorage, а он привязан к адресу страницы:
     туннель после каждого перезапуска выдаёт новый поддомен, и настройки
@@ -591,7 +639,7 @@ PERSONAL_PATHS = frozenset(
 )
 # Ответы, зависящие от выбранной человеком группы: кэшировать можно только
 # у него самого и с обязательной перепроверкой по ETag.
-PRIVATE_REVALIDATE_PATHS = frozenset({"/api/schedule", "/api/teachers"})
+PRIVATE_REVALIDATE_PATHS = frozenset({"/api/schedule", "/api/teachers", "/api/exams"})
 
 # Страница грузит только свои файлы (скрипты, стили, мост Telegram — локальная
 # копия) и шрифты Google. 'unsafe-inline' в script-src нужен из-за onload в
@@ -679,6 +727,7 @@ def create_app() -> web.Application:
             web.get("/", handle_index),
             web.get("/api/health", handle_health),
             web.get("/api/schedule", handle_schedule),
+            web.get("/api/exams", handle_exams),
             web.get("/api/teachers", handle_teachers),
             web.get("/api/teacher", handle_teacher),
             web.get("/api/settings", handle_settings),

@@ -29,6 +29,7 @@ from ..db.models import (
     ScheduleSource,
 )
 from ..parsing.dates import DATES_ALGO_VERSION, resolve_dates
+from ..parsing.semester import Semester, detect_semester
 from ..parsing.vstu_xls import LEVEL_MASTER, ParsedSchedule, parse_workbook
 from ..parsing.workbook import OLE_MAGIC, ZIP_MAGIC
 from . import changes as changes_svc
@@ -55,6 +56,13 @@ def _semester_bounds() -> tuple[date, date]:
         date.fromisoformat(settings.semester_start),
         date.fromisoformat(settings.semester_end),
     )
+
+
+def semester_of(source: ScheduleSource | None) -> Semester:
+    """Семестр, который сейчас лежит в файле источника; неизвестен — из настроек."""
+    if source is not None and source.sem_start and source.sem_end:
+        return Semester(source.sem_start, source.sem_end)
+    return Semester(*_semester_bounds())
 
 
 def dates_basis() -> str:
@@ -269,7 +277,9 @@ async def save_schedule(
     )
     faculty = faculty or parsed.faculty
     course = course or parsed.course
-    sem_start, sem_end = _semester_bounds()
+    semester = detect_semester(
+        parsed.block_days, parsed.term, parsed.year_start, Semester(*_semester_bounds())
+    )
 
     # Пустой разбор — это сбой чтения шахматки, а не «учебный отдел убрал все
     # пары»: иначе расписание всех групп файла стёрлось бы, а людям ушло бы
@@ -288,8 +298,10 @@ async def save_schedule(
     source_row = await session.get(ScheduleSource, source_id) if source_id else None
     basis = dates_basis()
     compare_dates = source_row is not None and source_row.date_basis == basis
+    before_semester = semester_of(source_row)
     if source_row is not None:
         source_row.date_basis = basis
+        source_row.sem_start, source_row.sem_end = semester.start, semester.end
 
     # Группы файла и группы, раньше принадлежавшие этому источнику, — одним
     # запросом: по запросу на группу выходило бы полсотни обращений к базе.
@@ -300,6 +312,21 @@ async def save_schedule(
     existing = {
         g.name: g for g in found if g.program_level == level and g.name in wanted
     }
+
+    # Семестр, из которого сейчас пары каждой группы. Обычно это прошлый
+    # семестр самого файла, но группа могла прийти из другого: новый семестр
+    # иногда кладут под новым именем, а старый файл ещё висит рядом.
+    held: dict[int, tuple[int, int]] = {}
+    for group in existing.values():
+        if group.source_id in (None, source_id):
+            held[group.id] = before_semester.key
+        else:
+            other = await session.get(ScheduleSource, group.source_id)
+            held[group.id] = semester_of(other).key
+            if held[group.id] > semester.key:
+                # там уже новый семестр — старый файл группу назад не забирает
+                names.remove(group.name)
+                notes.append(f"Группа {group.name}: новый семестр уже загружен из другого файла")
 
     # Группа пропала из файла (расформирована, переименована): в выборе группы
     # ей делать нечего, но данные и выбор людей остаются — только отвязываем.
@@ -339,6 +366,8 @@ async def save_schedule(
     protected: set[int] = set()
     for name, group in groups.items():
         was = len(before.get(group.id, []))
+        if held.get(group.id, semester.key) != semester.key:
+            continue  # сменился семестр: прежние пары кончились, беречь нечего
         if not per_group[name] and was:
             protected.add(group.id)
             notes.append(f"Группа {name}: в файле нет пар, прежнее расписание оставлено")
@@ -368,7 +397,8 @@ async def save_schedule(
         if group is None:
             continue
         origin, days = resolve_dates(
-            item.raw_note, item.weekday, item.week, sem_start, sem_end, item.block_dates
+            item.raw_note, item.weekday, item.week, semester.start, semester.end,
+            item.block_dates,
         )
         lesson = Lesson(
             group_id=group.id,
@@ -393,9 +423,30 @@ async def save_schedule(
             lesson.dates.append(LessonDate(on_date=day))
             dates_count += 1
 
+    # Новый семестр — это не правка старого: сравнение дало бы «убрана» и
+    # «добавлена» на каждую пару. Вместо него одно сообщение на группу.
+    switched = {
+        name for name, g in groups.items() if held.get(g.id, semester.key) != semester.key
+    }
+    for name in switched:
+        group = groups[name]
+        if per_group[name] and before.get(group.id) and semester.key > held[group.id]:
+            session.add(
+                ScheduleChange(
+                    group_id=group.id,
+                    summary=changes_svc.new_semester(name, semester),
+                    count=per_group[name],
+                )
+            )
+    if switched:
+        log.info("Файл %s: новый семестр %s — %s", source, semester.start, semester.end)
+
     _record_changes(
         session,
-        {name: g for name, g in groups.items() if g.id not in protected},
+        {
+            name: g for name, g in groups.items()
+            if g.id not in protected and name not in switched
+        },
         before,
         after,
         with_dates=compare_dates,

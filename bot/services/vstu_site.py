@@ -75,6 +75,15 @@ CACHE_TTL_SECONDS = 30 * 60
 PARTIAL_TTL_SECONDS = 2 * 60
 
 
+# Расписания экзаменов лежат в соседнем разделе, по странице на уровень:
+# `all` — бакалавриат и специалитет, `mag` — магистратура. Это вся очная форма.
+EXAM_PAGE_URL = "https://www.vstu.ru/student/raspisaniya/exam/index.php?dep={dep}"
+EXAM_SECTIONS: list[Department] = [
+    Department("all", "Экзамены: бакалавриат и специалитет", "", LEVEL_BACHELOR),
+    Department(MASTER_DEP, "Экзамены: магистратура", "", LEVEL_MASTER),
+]
+
+
 @dataclass(frozen=True)
 class SiteFile:
     """Один файл расписания на сайте."""
@@ -156,8 +165,10 @@ def parse_department_page(html: str, dep: Department, page_url: str) -> list[Sit
     return out
 
 
-async def _fetch_page(session: aiohttp.ClientSession, dep: Department) -> tuple[Department, str]:
-    url = PAGE_URL.format(dep=dep.dep)
+async def _fetch_page(
+    session: aiohttp.ClientSession, dep: Department, page_url: str = PAGE_URL
+) -> tuple[Department, str]:
+    url = page_url.format(dep=dep.dep)
     async with session.get(url) as resp:
         resp.raise_for_status()
         raw = await resp.read()
@@ -186,6 +197,25 @@ async def fetch_catalog() -> Catalog:
                 catalog.errors.append(f"{dep.title}: на странице нет ссылок на расписания")
                 catalog.failed_deps.add(dep.dep)
             catalog.files.extend(found)
+    return catalog
+
+
+async def fetch_exam_catalog() -> Catalog:
+    """Файлы экзаменов с обеих страниц раздела. Без кэша: нужен лишь обходу."""
+    catalog = Catalog(fetched_at=time.time())
+    async with aiohttp.ClientSession(timeout=FETCH_TIMEOUT) as session:
+        tasks = [_fetch_page(session, dep, EXAM_PAGE_URL) for dep in EXAM_SECTIONS]
+        for dep, result in zip(
+            EXAM_SECTIONS, await asyncio.gather(*tasks, return_exceptions=True)
+        ):
+            if isinstance(result, BaseException):
+                log.warning("Страница экзаменов %s не открылась: %s", dep.dep, result)
+                catalog.errors.append(f"{dep.title}: {result}")
+                catalog.failed_deps.add(dep.dep)
+                continue
+            catalog.files.extend(
+                parse_department_page(result[1], dep, EXAM_PAGE_URL.format(dep=dep.dep))
+            )
     return catalog
 
 

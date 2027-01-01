@@ -21,6 +21,7 @@ from sqlalchemy import select
 
 from ..db.models import Lesson, LessonDate
 from ..parsing.dates import ORIGIN_CALC
+from ..parsing.semester import SPRING, Semester
 from ..utils.formatting import DOW_FULL
 
 TYPE_TITLES = {"lek": "лекция", "sem": "практика", "lab": "лаба"}
@@ -335,6 +336,15 @@ def summarize(group_name: str, changes: list[Change]) -> str:
     if rest > 0:
         body.append(f"\n…и ещё {rest} изменений — смотрите в приложении.")
     return "\n".join([head, *body])
+
+
+def new_semester(group_name: str, semester: Semester) -> str:
+    """Сообщение о новом семестре — вместо списка из всех пар до единой."""
+    spring = semester.key[1] == SPRING
+    return (
+        f"📅 Вышло расписание на {'весенний' if spring else 'осенний'} семестр — "
+        f"<b>{html.escape(group_name)}</b>\n\nПары с {semester.start:%d.%m}, смотрите в приложении."
+    )
 
 
 async def snapshot(session, group_ids: list[int]) -> dict[int, list[LessonSig]]:

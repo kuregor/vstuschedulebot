@@ -6,6 +6,8 @@ from __future__ import annotations
 
 from datetime import date
 
+import pytest
+
 from bot.parsing.classify import (
     TYPE_LAB,
     TYPE_LECTURE,
@@ -237,6 +239,13 @@ def test_group_name_is_tidied_for_display():
     assert tidy_group_name("ИВТ -160") == "ИВТ-160"
     assert tidy_group_name("Ф - 169") == "Ф-169"
     assert tidy_group_name("ПП-351  (мясо)") == "ПП-351 (мясо)"
+    assert tidy_group_name("ЭМЭ-357 /1") == "ЭМЭ-357/1"
+
+
+@pytest.mark.parametrize("name", ["ПрИн - 166", "МиР-423", "МиР-1н", "Э-157/1", "ЭМЭ-357 /2"])
+def test_mixed_case_and_numbered_groups_are_groups(name):
+    """Эти группы парсер раньше терял, и выбрать их в приложении было нельзя."""
+    assert is_group_name(name)
 
 
 # ── даты из колонок с числами месяцев ────────────────────────────────────
