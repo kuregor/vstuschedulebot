@@ -231,17 +231,17 @@ def clean_prefs(raw) -> dict:
     пришло, проверяется здесь: чужой ключ или не тот тип просто отбрасываются,
     а не ложатся в базу как есть.
 
-    * `real` — режим «Реальные пары» на вкладке расписания;
     * `teacher` — чьё расписание открыто вместо группы, пусто — своя группа.
       Имя приходит из справочника уже сведённым, и переписывать его нельзя:
       приложение узнаёт открытого преподавателя в списке по точному
       совпадению.
+
+    Прежние версии приложения присылали ещё `real` — показ одних лишь реальных
+    пар. Теперь список всегда такой, и ключ отбрасывается как незнакомый.
     """
     if not isinstance(raw, dict):
         return {}
     prefs: dict = {}
-    if isinstance(raw.get("real"), bool):
-        prefs["real"] = raw["real"]
     if isinstance(raw.get("teacher"), str):
         prefs["teacher"] = raw["teacher"].strip()[:TEACHER_NAME_MAX]
     return prefs
@@ -411,7 +411,7 @@ def _layout(items: list[dict], today: date, semester: Semester | None = None) ->
                 "range": _week_range_label(span, today),
                 # те же границы, но машинными датами: по ним приложение
                 # оставляет в списке только пары, которые в это повторение
-                # недели действительно идут (режим «Реальные пары»)
+                # недели действительно идут
                 "from": span[0].isoformat(),
                 "to": span[1].isoformat(),
                 "count": plural_pairs(total),

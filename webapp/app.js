@@ -29,10 +29,6 @@ const state = {
   // не открывается, а экран настроек показывает загрузку, кто бы его ни
   // перерисовал.
   settings: null, level: "", faculty: "", busy: "",
-  // «Реальные пары»: показывать только те, что идут на ближайшем повторении
-  // недели, — см. realLessons(). Выбор с экрана настроек; хранит его бот, на
-  // устройстве копия — см. «личные настройки».
-  real: false,
   // Первая загрузка группы, когда показать нечего даже из кэша: pending —
   // запрос ещё идёт, failure — почему не вышло. Лежат в state, а не только
   // на экране: пока идёт запрос, экран перерисовывают и другие (пришли
@@ -210,14 +206,6 @@ function writeCache(box) {
 
 const dropCache = () => storeDrop(CACHE_KEY);
 
-/* Режим показа списка — выбор с экрана настроек. Хранится отдельно от кэша
-   расписания: переключение не должно ронять сам кэш и заставлять приложение
-   идти в сеть. Это копия на устройстве, сам выбор хранит бот — см. «личные
-   настройки». */
-const REAL_KEY = "real";
-const readReal = () => storeGet(REAL_KEY) === "1";
-const writeReal = (on) => storeSet(REAL_KEY, on ? "1" : "0");
-
 /* Заметки к парам. Ключ — «id пары|дата», как их присылает сервер: заметка
    висит на конкретном занятии конкретного числа, а не на паре вообще.
 
@@ -235,8 +223,8 @@ function readNotes() {
 const writeNotes = (notes) => writeJson(NOTES_KEY, notes);
 
 /* Открытый преподаватель переживает перезапуск приложения: им пользуются и
-   сами преподаватели, которым своя группа ни к чему. Как и «Реальные пары»,
-   его хранит бот, а здесь лежит копия — см. «личные настройки».
+   сами преподаватели, которым своя группа ни к чему. Хранит его бот, а здесь
+   лежит копия — см. «личные настройки».
 
    Ответы /api/teacher лежат в кэше так же, как расписание группы: открытый
    однажды преподаватель встаёт на экран сразу, а у сервера спрашивается
@@ -302,23 +290,21 @@ const dropDirectory = () => storeDrop(DIRECTORY_KEY);
 
 /* ── личные настройки: хранит бот, на устройстве копия ─────────────
 
-   «Реальные пары» и открытый преподаватель раньше жили только в
-   localStorage. Но он привязан к адресу страницы, а адрес туннеля меняется
+   Сейчас настройка одна — открытый преподаватель. Раньше он жил только в
+   localStorage. Но тот привязан к адресу страницы, а адрес туннеля меняется
    при каждом перезапуске бота: на новом поддомене localStorage пустой, и
    настройки обнулялись. Теперь их хранит бот (/api/prefs), а копия на
    устройстве нужна для первого кадра — чтобы экран сразу был правильным.
 
    Правка уходит боту сразу и только своим ключом: бот дописывает настройки,
-   а не заменяет (см. /api/prefs), поэтому «Реальные пары» не затирают
-   преподавателя, о котором устройство ещё не знает. Раньше каждая отправка
-   несла настройки целиком, и на новом поддомене (localStorage пуст)
-   переключатель до ответа сверки стирал у бота открытого преподавателя.
+   а не заменяет (см. /api/prefs), поэтому одна настройка не затирает другую,
+   о которой устройство ещё не знает.
 
    Не дошла — правка остаётся в списке неотправленных (он же лежит на
    устройстве), и при следующем запуске уходит снова, а не затирается
    прежним значением с сервера. Остальные ключи при запуске берутся у бота:
    их могли поменять с другого телефона. */
-const PREFS_KEYS = ["real", "teacher"];
+const PREFS_KEYS = ["teacher"];
 const PREFS_PENDING_KEY = "prefs.pending";
 
 /* Неотправленные правки {ключ: значение}. Держим в памяти, а на устройство
@@ -403,11 +389,6 @@ async function syncPrefs() {
    правка с устройства новее и ответ бота уже не в счёт. */
 function adoptPrefs(prefs, skip) {
   let changed = false;
-  if (!skip.has("real") && typeof prefs.real === "boolean" && prefs.real !== state.real) {
-    state.real = prefs.real;
-    writeReal(state.real);
-    changed = true;
-  }
   let reload = false;
   if (!skip.has("teacher") && typeof prefs.teacher === "string"
       && prefs.teacher !== state.teacher) {
@@ -1132,21 +1113,23 @@ function renderTopbar() {
    В шаблоне учебного отдела две пары могут делить один слот: у САПР-1.4 во
    вторник недели 1 стоят и лаба (29.09, 27.10, …), и лекция (15.09, 13.10,
    …) — обе в неделе 1, но в конкретный вторник идёт ровно одна. Приложение
-   рисует такой слот блоком «2 ПАРЫ», и какая будет на самом деле — не видно.
+   рисовало такой слот блоком «2 ПАРЫ», и какая будет на самом деле — было не
+   видно.
 
-   В режиме «Реальные пары» остаются те, у которых есть дата внутри границ
-   недели (week.from … week.to — ближайшее её повторение, оно же подписано в
-   шапке). Даты приходят строками «ГГГГ-ММ-ДД», поэтому сравниваются как есть.
+   Поэтому остаются те, у которых есть дата внутри границ недели (week.from …
+   week.to — ближайшее её повторение, оно же подписано в шапке); остальные
+   видны в «Календаре». Даты приходят строками «ГГГГ-ММ-ДД», поэтому
+   сравниваются как есть.
 
    Пары без дат остаются всегда: расчёт мог не найти ни одной (файл без
    колонок с числами месяцев), и спрятать такую пару хуже, чем показать. */
 function realLessons(week, day) {
-  if (!state.real || !week.from || !week.to) return day.lessons;
+  if (!week.from || !week.to) return day.lessons;
   return day.lessons.filter((lesson) => !lesson.dates.length
     || lesson.dates.some((on) => on >= week.from && on <= week.to));
 }
 
-/* Подпись дня в режиме «реальные пары»: одна дата вместо перечня всех дат
+/* Подпись дня: одна дата вместо перечня всех дат
    этого дня за месяц («01 · 15 · 29 сент»). Берём её у самих пар — так она
    точно про то, что показано ниже. */
 function realDayLabel(week, day) {
@@ -1282,8 +1265,8 @@ function renderList() {
   }
 
   weeks.forEach((week) => {
-    // пустые дни в финальном макете скрыты; в режиме «реальные пары» день
-    // может опустеть и здесь — значит на этой неделе он свободен
+    // пустые дни в финальном макете скрыты; день может опустеть и здесь —
+    // значит на этой неделе он свободен
     const days = week.days
       .map((day) => Object.assign({}, day, { lessons: realLessons(week, day) }))
       .filter((day) => day.lessons.length);
@@ -1293,7 +1276,7 @@ function renderList() {
     const head = el("div", `week-head${week.id === 2 ? " w2" : ""}`);
     head.append(el("span", "label", week.label), el("span", "range", week.range),
       // счётчик с сервера считает весь шаблон недели, после фильтра он другой
-      el("span", "count", state.real ? pluralPairs(total).toLowerCase() : week.count));
+      el("span", "count", pluralPairs(total).toLowerCase()));
     block.append(head);
 
     if (!days.length) {
@@ -1309,7 +1292,7 @@ function renderList() {
       const head2 = el("div", "day-head");
       head2.append(el("span", "short", day.short), el("span", "name", day.name));
       if (day.is_today) head2.append(el("span", "badge", "СЕГОДНЯ"));
-      head2.append(el("span", "dates", state.real ? realDayLabel(week, day) : day.dates));
+      head2.append(el("span", "dates", realDayLabel(week, day)));
       card.append(head2);
 
       const slots = el("div", "slots");
@@ -2196,47 +2179,6 @@ function settingsRow(label, value, hint, onClick) {
   return row;
 }
 
-/* «14–19 сен и 21–26 сен» — границы ближайших повторений обеих недель.
-   Берём подписи, уже посчитанные сервером для шапок недель, только без
-   пометки «· сейчас»: здесь она не к месту. */
-function weekSpans() {
-  const weeks = state.data && !state.data.empty ? state.data.weeks : [];
-  const ranges = weeks.map((week) => week.range.replace(" · сейчас", ""));
-  return ranges.length === 2 ? `${ranges[0]} и ${ranges[1]}` : "";
-}
-
-/* Пункт «Список пар»: показывать шаблон недель целиком или только то, что
-   идёт на ближайшем повторении каждой недели (см. realLessons). */
-function viewCard() {
-  const card = el("div", "set-card");
-  card.append(el("div", "set-cap", "СПИСОК ПАР"));
-
-  const seg = el("div", "seg");
-  [[false, "Все пары"], [true, "Реальные пары"]].forEach(([value, label]) => {
-    const btn = el("button", state.real === value ? "on" : null, label);
-    btn.onclick = () => {
-      haptic();
-      if (state.real !== value) {
-        state.real = value;
-        writeReal(value);
-        pushPrefs("real");
-      }
-      render();
-    };
-    seg.append(btn);
-  });
-  card.append(seg);
-
-  const spans = weekSpans();
-  card.append(el("div", "set-hint", state.real
-    ? (spans
-      ? `Только пары, которые идут ${spans}. Остальные — в «Календаре».`
-      : "Только пары, которые идут на ближайших двух неделях.")
-    : "Всё, что стоит в файле учебного отдела. Пары, делящие одно время, "
-      + "показываются одним блоком — идут они по очереди, в разные даты."));
-  return card;
-}
-
 /* Пункт «Уведомления»: писать ли в чат, когда расписание группы изменилось.
 
    Хранится у бота, а не в localStorage: сообщение отправляет он сам, и знать
@@ -2324,7 +2266,6 @@ function renderSettings() {
     () => openPicker("group")));
   wrap.append(rows);
 
-  wrap.append(viewCard());
   wrap.append(notifyCard());
 
   const note = el("div", "set-note");
@@ -2744,7 +2685,6 @@ function syncViewportHeight() {
 }
 
 async function boot() {
-  state.real = readReal();
   // Manrope приезжает позже первого кадра и шире системного шрифта —
   // заголовок подгоняется заново, когда шрифт загрузился.
   document.fonts?.addEventListener?.("loadingdone", () => {
