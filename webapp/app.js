@@ -28,7 +28,12 @@ const state = {
   // загрузки, пока идёт выбор файла или группы: на это время повторный выбор
   // не открывается, а экран настроек показывает загрузку, кто бы его ни
   // перерисовал.
-  settings: null, level: "", faculty: "", busy: "",
+  settings: null, level: "", busy: "",
+  // Выбор у каждого уровня свой: pick_* — группа, выбранная там последней, с её
+  // факультетом и курсом ({faculty, url, id, name}); хранит бот, см. «личные
+  // настройки». browse — что открыто на экране настроек прямо сейчас
+  // ({faculty, url} по уровням), groups — группы уже открытых файлов по адресу.
+  pick_bachelor: null, pick_master: null, browse: {}, groups: {},
   // Первая загрузка группы, когда показать нечего даже из кэша: pending —
   // запрос ещё идёт, failure — почему не вышло. Лежат в state, а не только
   // на экране: пока идёт запрос, экран перерисовывают и другие (пришли
@@ -290,10 +295,10 @@ const dropDirectory = () => storeDrop(DIRECTORY_KEY);
 
 /* ── личные настройки: хранит бот, на устройстве копия ─────────────
 
-   Сейчас настройка одна — открытый преподаватель. Раньше он жил только в
-   localStorage. Но тот привязан к адресу страницы, а адрес туннеля меняется
-   при каждом перезапуске бота: на новом поддомене localStorage пустой, и
-   настройки обнулялись. Теперь их хранит бот (/api/prefs), а копия на
+   Это открытый преподаватель и группы, выбранные на каждом уровне образования.
+   Раньше настройки жили только в localStorage. Но он привязан к адресу
+   страницы, а адрес туннеля меняется при каждом перезапуске бота: на новом
+   поддомене localStorage пустой, и настройки обнулялись. Теперь их хранит бот (/api/prefs), а копия на
    устройстве нужна для первого кадра — чтобы экран сразу был правильным.
 
    Правка уходит боту сразу и только своим ключом: бот дописывает настройки,
@@ -304,7 +309,8 @@ const dropDirectory = () => storeDrop(DIRECTORY_KEY);
    устройстве), и при следующем запуске уходит снова, а не затирается
    прежним значением с сервера. Остальные ключи при запуске берутся у бота:
    их могли поменять с другого телефона. */
-const PREFS_KEYS = ["teacher"];
+const PICK_KEYS = ["pick_bachelor", "pick_master"];
+const PREFS_KEYS = ["teacher", ...PICK_KEYS];
 const PREFS_PENDING_KEY = "prefs.pending";
 
 /* Неотправленные правки {ключ: значение}. Держим в памяти, а на устройство
@@ -380,7 +386,8 @@ async function syncPrefs() {
   const prefs = data && data.prefs && typeof data.prefs === "object" ? data.prefs : {};
   // Ключа у бота нет — первый запуск этой версии или настройку ещё ни разу
   // не трогали. Отдаём ему копию с устройства, а не затираем её пустой.
-  const unknown = PREFS_KEYS.filter((key) => !mine.has(key) && !(key in prefs));
+  const unknown = PREFS_KEYS.filter((key) =>
+    !mine.has(key) && !(key in prefs) && state[key] !== null);
   adoptPrefs(prefs, mine);
   if (unknown.length) pushPrefs(...unknown);
 }
@@ -399,6 +406,13 @@ function adoptPrefs(prefs, skip) {
     reload = !!state.teacher;
     changed = true;
   }
+  PICK_KEYS.forEach((key) => {
+    if (skip.has(key) || !validPick(prefs[key])
+        || JSON.stringify(prefs[key]) === JSON.stringify(state[key])) return;
+    state[key] = prefs[key];
+    writeJson(key, prefs[key]);
+    changed = true;
+  });
   if (!changed) return;
   render();
   if (!currentExams()) loadExams();
@@ -2146,18 +2160,67 @@ async function loadSettings() {
   state.settings = await api("/api/settings", { timeout: SETTINGS_TIMEOUT_MS });
   const picked = state.settings.selected;
   state.level = state.level || picked.level || state.settings.levels[0]?.key || "";
-  state.faculty = state.faculty || picked.faculty || "";
-  if (!currentFaculty()) state.faculty = facultiesOf(state.level)[0]?.key || "";
+  if (picked.url) state.groups[picked.url] = state.settings.groups;
+  // Открытая сейчас группа — она же последняя на своём уровне: её могли выбрать
+  // с другого устройства или ещё до того, как выбор стал запоминаться.
+  if (picked.level && picked.group_id) {
+    rememberPick(picked.level, {
+      faculty: picked.faculty, url: picked.url, id: picked.group_id, name: picked.group_name,
+    });
+  }
+}
+
+/* ── выбор на каждом уровне образования ────────────────────────────
+
+   Бакалавриат и магистратура помнят свой факультет, курс и группу порознь:
+   заглянул на другой уровень поискать чужую группу — своя на прежнем месте.
+   Вместе с уровнем открывается и его группа: на главной сразу её расписание.
+   На уровне, где ещё ничего не выбирали, открытая группа остаётся прежней. */
+const pickKey = (level) => `pick_${level}`;
+const pickOf = (level) => state[pickKey(level)] || null;
+const validPick = (pick) => !!pick && typeof pick === "object"
+  && Number.isInteger(pick.id) && !!pick.name && !!pick.url;
+
+function rememberPick(level, pick) {
+  const key = pickKey(level);
+  if (!PICK_KEYS.includes(key) || !validPick(pick)
+      || JSON.stringify(pick) === JSON.stringify(state[key])) return;
+  state[key] = pick;
+  writeJson(key, pick);
+  pushPrefs(key);
+}
+
+/* Что открыто на экране настроек: сначала запомненное на этом уровне, а если
+   там ещё ничего не выбирали — первый факультет без курса. */
+function browsing() {
+  const level = state.level;
+  if (!state.browse[level]) {
+    const pick = pickOf(level);
+    state.browse[level] = pick
+      ? { faculty: pick.faculty, url: pick.url }
+      : { faculty: facultiesOf(level)[0]?.key || "", url: "" };
+  }
+  return state.browse[level];
+}
+
+function pickLevel(level) {
+  haptic();
+  // Недосмотренное на прежнем уровне сбрасываем до его группы, если она есть
+  if (level !== state.level && pickOf(state.level)) delete state.browse[state.level];
+  state.level = level;
+  render();
+  const pick = pickOf(level);
+  if (pick && pick.id !== state.settings.selected.group_id) pickGroup(pick, { stay: true });
 }
 
 const levelsOf = () => state.settings?.levels || [];
 const facultiesOf = (levelKey) =>
   levelsOf().find((l) => l.key === levelKey)?.faculties || [];
 const currentFaculty = () =>
-  facultiesOf(state.level).find((f) => f.key === state.faculty) || null;
+  facultiesOf(state.level).find((f) => f.key === browsing().faculty) || null;
 const currentFiles = () => currentFaculty()?.files || [];
 const currentFile = () =>
-  currentFiles().find((f) => f.url === state.settings?.selected.url) || null;
+  currentFiles().find((f) => f.url === browsing().url) || null;
 
 function statusLine(file) {
   if (!file) return "";
@@ -2234,12 +2297,7 @@ function renderSettings() {
   const seg = el("div", "seg");
   levelsOf().forEach((level) => {
     const btn = el("button", state.level === level.key ? "on" : null, level.title);
-    btn.onclick = () => {
-      haptic();
-      state.level = level.key;
-      state.faculty = facultiesOf(level.key)[0]?.key || "";
-      render();
-    };
+    btn.onclick = () => pickLevel(level.key);
     seg.append(btn);
   });
   levelCard.append(seg);
@@ -2248,11 +2306,11 @@ function renderSettings() {
   const faculty = currentFaculty();
   const file = currentFile();
   const selected = settings.selected;
-  const selectedGroup = settings.groups.find((g) => g.id === selected.group_id);
-  // Открыли другой курс, а группу в нём ещё не выбрали: у бота по-прежнему
-  // выбрана прежняя группа, и на главной — её расписание. Так и пишем,
-  // а не «не выбрано».
-  const elsewhere = !selectedGroup && selected.group_id ? selected.group_name : "";
+  // Группа, запомненная на этом уровне, — если открыт именно её курс.
+  const pick = pickOf(state.level);
+  const own = pick && file && pick.url === file.url ? pick : null;
+  // На главной при этом может быть расписание другой группы — так и пишем.
+  const other = selected.group_id && selected.group_id !== own?.id ? selected.group_name : "";
 
   const rows = el("div", "set-card set-rows");
   // Подписи есть только у курса: там видно, загружен ли файл и когда обновлялся.
@@ -2261,9 +2319,13 @@ function renderSettings() {
     () => openPicker("faculty")));
   rows.append(settingsRow("Курс", file ? file.title : "", statusLine(file),
     () => openPicker("course")));
-  rows.append(settingsRow("Группа", selectedGroup ? selectedGroup.name : elsewhere,
-    elsewhere ? "из другого курса — выберите группу этого, чтобы сменить" : "",
-    () => openPicker("group")));
+  rows.append(settingsRow("Группа", own ? own.name : "",
+    other ? `сейчас открыта ${other}` : "",
+    () => {
+      // список групп запомненного курса в этот запуск ещё не читали
+      if (file && !state.groups[file.url]) pickFile(file);
+      else openPicker("group");
+    }));
   wrap.append(rows);
 
   wrap.append(notifyCard());
@@ -2302,9 +2364,9 @@ function openPicker(kind) {
     if (kind === "faculty") {
       title = "Факультет";
       facultiesOf(state.level).forEach((f) => {
-        list.append(optionNode(f.short, f.title, f.key === state.faculty, () => {
+        list.append(optionNode(f.short, f.title, f.key === browsing().faculty, () => {
           haptic("medium");
-          state.faculty = f.key;
+          browsing().faculty = f.key;
           closeSheet();
           render();
         }));
@@ -2314,18 +2376,19 @@ function openPicker(kind) {
     if (kind === "course") {
       title = "Курс";
       currentFiles().forEach((f) => {
-        list.append(optionNode(f.title, statusLine(f), f.url === settings.selected.url,
+        list.append(optionNode(f.title, statusLine(f), f.url === browsing().url,
           () => { haptic("medium"); closeSheet(); pickFile(f); }));
       });
     }
 
     if (kind === "group") {
       title = "Группа";
-      if (!settings.groups.length) {
+      const groups = state.groups[currentFile()?.url] || [];
+      if (!groups.length) {
         list.append(el("div", "free-day", "Сначала выберите курс — бот загрузит файл расписания."));
       }
-      settings.groups.forEach((g) => {
-        list.append(optionNode(g.name, "", g.id === settings.selected.group_id,
+      groups.forEach((g) => {
+        list.append(optionNode(g.name, "", g.id === pickOf(state.level)?.id,
           () => { haptic("medium"); closeSheet(); pickGroup(g); }));
       });
     }
@@ -2446,7 +2509,7 @@ function openTeacherPicker() {
 
 /* Выбор курса. Сам выбор общий, у бота меняется только то, что файл
    теперь нужно держать загруженным; группа человека остаётся прежней, пока
-   он не выберет новую (см. elsewhere в renderSettings). */
+   он не выберет новую (см. other в renderSettings). */
 async function pickFile(file) {
   if (state.busy) return;
   state.busy = "Открываем файл расписания…";
@@ -2461,8 +2524,8 @@ async function pickFile(file) {
     });
     // settings перечитываем целиком: у источника изменились статус и счётчики
     await loadSettings();
-    state.settings.selected.url = resp.source.url;
-    state.settings.groups = resp.groups;
+    browsing().url = resp.source.url;
+    state.groups[resp.source.url] = resp.groups;
   } catch (err) {
     state.busy = "";
     if (state.tab === "settings") showError(explainFailure(err), () => pickFile(file));
@@ -2473,14 +2536,16 @@ async function pickFile(file) {
   render();
   // Шторку групп открываем, только если человек всё ещё в настройках и
   // поверх ничего нет: пока качался файл, он мог уйти на другой экран.
-  if (state.settings.groups.length && state.tab === "settings" && !state.sheet) {
+  if (state.groups[file.url]?.length && state.tab === "settings" && !state.sheet) {
     openPicker("group");
   }
 }
 
-async function pickGroup(group) {
+/* stay — остаться в настройках: группа сменилась вместе с уровнем, и человек
+   ещё выбирает. */
+async function pickGroup(group, { stay = false } = {}) {
   if (state.busy) return;
-  state.busy = "Сохраняем выбор группы…";
+  state.busy = stay ? `Открываем ${group.name}…` : "Сохраняем выбор группы…";
   // ответы, запрошенные до смены группы, на экран уже не нужны
   cancelSchedule();
   render();
@@ -2492,15 +2557,18 @@ async function pickGroup(group) {
     });
   } catch (err) {
     state.busy = "";
-    if (state.tab === "settings") showError(explainFailure(err), () => pickGroup(group));
+    if (state.tab === "settings") showError(explainFailure(err), () => pickGroup(group, { stay }));
     else showToast("Группа не сохранилась: " + explainFailure(err));
     return;
   }
   state.busy = "";
   state.settings.selected.group_id = group.id;
   state.settings.selected.group_name = group.name;
+  rememberPick(state.level, {
+    faculty: browsing().faculty, url: browsing().url, id: group.id, name: group.name,
+  });
   // Группа выбрана — в настройках больше делать нечего, показываем расписание.
-  state.tab = "list";
+  if (!stay) state.tab = "list";
   // Прежняя группа больше не текущая: её расписание на экране выдавало бы
   // себя за новое, если загрузка не удастся. Кэш чистим до запроса: если он
   // не дойдёт, на следующем запуске из кэша поднялась бы прежняя группа.
@@ -2685,6 +2753,10 @@ function syncViewportHeight() {
 }
 
 async function boot() {
+  PICK_KEYS.forEach((key) => {
+    const pick = readJson(key);
+    if (validPick(pick)) state[key] = pick;
+  });
   // Manrope приезжает позже первого кадра и шире системного шрифта —
   // заголовок подгоняется заново, когда шрифт загрузился.
   document.fonts?.addEventListener?.("loadingdone", () => {

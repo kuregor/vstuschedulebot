@@ -224,6 +224,27 @@ TEACHER_NAME_MAX = 128
 SOURCE_URL_MAX = 500
 
 
+# Уровни, у каждого из которых приложение помнит свою группу.
+PICK_KEYS = ("pick_bachelor", "pick_master")
+GROUP_NAME_MAX = 32  # столько вмещают groups.name и schedule_sources.faculty
+
+
+def _clean_pick(raw) -> dict | None:
+    """Группа, выбранная на уровне образования: {faculty, url, id, name}."""
+    if not isinstance(raw, dict):
+        return None
+    group_id = raw.get("id")
+    if isinstance(group_id, bool) or not isinstance(group_id, int) or not 0 < group_id < 2**31:
+        return None
+    limits = {"faculty": GROUP_NAME_MAX, "url": SOURCE_URL_MAX, "name": GROUP_NAME_MAX}
+    for key, limit in limits.items():
+        if not isinstance(raw.get(key), str) or len(raw[key]) > limit:
+            return None
+    if not raw["url"] or not raw["name"]:
+        return None
+    return {"id": group_id, **{key: raw[key] for key in limits}}
+
+
 def clean_prefs(raw) -> dict:
     """Личные настройки приложения из запроса — только известные ключи.
 
@@ -235,6 +256,10 @@ def clean_prefs(raw) -> dict:
       Имя приходит из справочника уже сведённым, и переписывать его нельзя:
       приложение узнаёт открытого преподавателя в списке по точному
       совпадению.
+    * `pick_bachelor`, `pick_master` — группа, выбранная на этом уровне
+      последней, с её факультетом и курсом. Это только память экрана настроек;
+      чьё расписание открыто, по-прежнему решает `users.group_id`. Ключи
+      раздельные, чтобы выбор с двух устройств сливался, а не затирался.
 
     Прежние версии приложения присылали ещё `real` — показ одних лишь реальных
     пар. Теперь список всегда такой, и ключ отбрасывается как незнакомый.
@@ -244,6 +269,10 @@ def clean_prefs(raw) -> dict:
     prefs: dict = {}
     if isinstance(raw.get("teacher"), str):
         prefs["teacher"] = raw["teacher"].strip()[:TEACHER_NAME_MAX]
+    for key in PICK_KEYS:
+        pick = _clean_pick(raw.get(key))
+        if pick is not None:
+            prefs[key] = pick
     return prefs
 
 
